@@ -708,6 +708,58 @@ enum UiAction {
     Refresh,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WindowControl {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+fn window_icon(control: WindowControl, maximized: bool) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let p = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = gpui::PathBuilder::stroke(px(2.));
+            match control {
+                WindowControl::Minimize => {
+                    path.move_to(p(3., 11.));
+                    path.line_to(p(13., 11.));
+                }
+                WindowControl::Maximize if maximized => {
+                    path.move_to(p(5., 4.));
+                    path.line_to(p(5., 2.));
+                    path.line_to(p(14., 2.));
+                    path.line_to(p(14., 11.));
+                    path.line_to(p(12., 11.));
+                    path.move_to(p(2., 5.));
+                    path.line_to(p(11., 5.));
+                    path.line_to(p(11., 14.));
+                    path.line_to(p(2., 14.));
+                    path.close();
+                }
+                WindowControl::Maximize => {
+                    path.move_to(p(3., 3.));
+                    path.line_to(p(13., 3.));
+                    path.line_to(p(13., 13.));
+                    path.line_to(p(3., 13.));
+                    path.close();
+                }
+                WindowControl::Close => {
+                    path.move_to(p(3., 3.));
+                    path.line_to(p(13., 13.));
+                    path.move_to(p(13., 3.));
+                    path.line_to(p(3., 13.));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, window.text_style().color);
+            }
+        },
+    )
+    .size(px(16.))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AddAccountStep {
     #[default]
@@ -774,16 +826,112 @@ impl Switcher {
         view.run(None, cx);
         let entity = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            entity.update(cx, |view, cx| {
-                if view.busy {
-                    log::info!("ui.close.blocked reason=operation_in_progress");
-                    view.status = "Keep qSwitch open until the operation and session backup finish. Close the game first if it is running.".into();
-                    cx.notify();
-                    false
-                } else { true }
-            }).unwrap_or(true)
+            entity
+                .update(cx, |view, cx| view.allow_close(cx))
+                .unwrap_or(true)
         });
         view
+    }
+
+    fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            log::info!("ui.close.blocked reason=operation_in_progress");
+            self.status = "Keep qSwitch open until the operation and session backup finish. Close the game first if it is running.".into();
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn window_control(
+        &mut self,
+        control: WindowControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        log::debug!("ui.window.control action={control:?}");
+        match control {
+            WindowControl::Minimize => window.minimize_window(),
+            WindowControl::Maximize => window.zoom_window(),
+            WindowControl::Close => {
+                if self.allow_close(cx) {
+                    window.remove_window();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn window_button(
+        &self,
+        control: WindowControl,
+        window: &Window,
+        dark: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let maximized = window.is_maximized();
+        let (id, label, area) = match control {
+            WindowControl::Minimize => (
+                "window-minimize",
+                "Minimize window",
+                gpui::WindowControlArea::Min,
+            ),
+            WindowControl::Maximize => (
+                "window-maximize",
+                if maximized {
+                    "Restore window"
+                } else {
+                    "Maximize window"
+                },
+                gpui::WindowControlArea::Max,
+            ),
+            WindowControl::Close => (
+                "window-close",
+                "Close window",
+                gpui::WindowControlArea::Close,
+            ),
+        };
+        let ink = if dark { 0xf2f1ee } else { 0x101014 };
+        let bg = if dark { 0x121316 } else { 0xf2f1ee };
+        let hover_bg = if matches!(control, WindowControl::Close) {
+            if dark { 0xff6259 } else { 0xb3261e }
+        } else {
+            ink
+        };
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .window_control_area(area)
+            .size(px(48.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_l_1()
+            .border_color(rgb(ink).opacity(0.16))
+            .text_color(rgb(ink))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(bg)))
+            .focus(|s| s.border_color(rgb(0x2d81ff)).border_2())
+            // Handle clicks here; leave native hit testing available for snap layouts.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                view.window_control(control, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        view.window_control(control, window, cx);
+                    }
+                }),
+            )
+            .child(window_icon(control, maximized))
     }
 
     fn run(&mut self, operation: Option<Operation>, cx: &mut Context<Self>) {
@@ -1200,18 +1348,31 @@ impl Render for Switcher {
             .font_family("Segoe UI")
             .child(
                 div()
+                    .id("titlebar")
+                    .role(gpui::Role::Toolbar)
+                    .aria_label("Window controls")
                     .h(px(48.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .px_6()
                     .border_b_1()
                     .border_color(rgb(ink).opacity(0.16))
                     .child(
                         div()
+                            .id("window-drag")
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                            .h_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .px_6()
                             .font_family("Consolas")
                             .text_size(px(11.))
                             .child("qSwitch / RIOT ACCOUNT PROFILES"),
-                    ),
+                    )
+                    .child(self.window_button(WindowControl::Minimize, window, dark, cx))
+                    .child(self.window_button(WindowControl::Maximize, window, dark, cx))
+                    .child(self.window_button(WindowControl::Close, window, dark, cx)),
             )
             .child(
                 div()
@@ -1332,6 +1493,7 @@ pub fn open(cx: &mut App) {
             window_min_size: Some(size(px(720.), px(640.))),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("qSwitch".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()

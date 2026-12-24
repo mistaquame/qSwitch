@@ -49,6 +49,10 @@ normal window closure during operations; forced termination, Windows shutdown,
 or a crash can still prevent backup. A game that has not started within three
 minutes produces an error; check login prompts or updates in Riot Client.
 
+The app-drawn title strip contains Minimize, Maximize/Restore and Close controls.
+Drag the label area to move the window, or double-click it to maximize/restore.
+The Close control uses the same operation/backup guard as normal Windows closure.
+
 Profiles are stored in the user's Windows Roaming AppData under
 `qSwitch/Profiles`. They contain live session credentials: keep this folder
 private. No session data is sent over the network by qSwitch. Interrupted copy
