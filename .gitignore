@@ -1,0 +1,5 @@
+/target
+Profiles/
+fixtures/
+*.log
+.codebase-memory/
