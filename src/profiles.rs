@@ -73,6 +73,7 @@ pub fn retry<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
                         io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
                     ) || matches!(error.raw_os_error(), Some(32 | 33))) =>
             {
+                log::debug!("filesystem.retry attempt={} error={error}", attempt + 1);
                 thread::sleep(Duration::from_millis(200))
             }
             Err(error) => return Err(error),
@@ -131,12 +132,15 @@ fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 pub fn remove_tree(path: &Path) -> io::Result<()> {
+    log::debug!("filesystem.remove.begin path={}", path.display());
     if !path.try_exists()? {
         return Ok(());
     }
     check_tree(path)?;
     retry(|| fs::remove_dir_all(path))
-        .map_err(|e| path_error("Cannot remove session directory", path, e))
+        .map_err(|e| path_error("Cannot remove session directory", path, e))?;
+    log::debug!("filesystem.remove.complete path={}", path.display());
+    Ok(())
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -165,6 +169,11 @@ fn temporary(parent: &Path) -> io::Result<PathBuf> {
 }
 
 fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
+    log::debug!(
+        "session.validate source={} target={}",
+        source.display(),
+        target.display()
+    );
     check_tree(source).map_err(|e| io::Error::new(e.kind(), format!("Cannot read session {}: {e}. Run Riot Client and log in with Stay signed in checked.", source.display())))?;
     let parent = target
         .parent()
@@ -185,18 +194,29 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
         return Err(invalid("Session source and target must not overlap."));
     }
     let staging = temporary(parent)?;
+    log::debug!(
+        "session.copy.begin source={} staging={}",
+        source.display(),
+        staging.display()
+    );
     if let Err(error) = copy_tree(source, &staging) {
+        log::error!("session.copy.failed error={error}");
         let cleanup = remove_tree(&staging);
         return Err(io::Error::new(
             error.kind(),
             format!("Session copy failed: {error}; staging cleanup: {cleanup:?}"),
         ));
     }
+    log::debug!("session.copy.complete target={}", target.display());
     let old = if target.try_exists()? {
         check_tree(target)?;
         let old = temporary(parent)?;
         fs::remove_dir(&old)?;
         if let Err(error) = retry(|| fs::rename(target, &old)) {
+            log::error!(
+                "session.replace.failed target={} error={error}",
+                target.display()
+            );
             let _ = remove_tree(&staging);
             return Err(path_error(
                 "Cannot move previous session aside",
@@ -204,12 +224,18 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
                 error,
             ));
         }
+        log::debug!("session.previous.retained path={}", old.display());
         Some(old)
     } else {
         None
     };
     if let Err(error) = retry(|| fs::rename(&staging, target)) {
+        log::error!(
+            "session.install.failed target={} error={error}",
+            target.display()
+        );
         let rollback = old.as_ref().map(|old| retry(|| fs::rename(old, target)));
+        log::warn!("session.rollback result={rollback:?}");
         let _ = remove_tree(&staging);
         return Err(io::Error::new(
             error.kind(),
@@ -218,6 +244,7 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
             ),
         ));
     }
+    log::debug!("session.install.complete target={}", target.display());
     if let Some(old) = old {
         remove_tree(&old).map_err(|e| {
             io::Error::new(
@@ -229,6 +256,7 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
             )
         })?;
     }
+    log::debug!("session.replace.complete target={}", target.display());
     Ok(())
 }
 

@@ -55,5 +55,25 @@ Tests use only synthetic data in temporary folders. Live account switching and
 game launches require the explicit manual verification in AGENTS.md.
 The UI follows DESIGN.md using its permitted Segoe UI and Consolas fallbacks.
 
+Debug builds (`cargo run` or `target/debug/qswitch.exe`) write to the console
+and `%LOCALAPPDATA%\qSwitch\Logs\debug.log`. The app shows the exact log path
+in its footer. Logs append across restarts and rotate at 1 MiB, retaining
+`debug.previous.log` alongside the current file.
+
+Logs record UTC Unix timestamps in milliseconds, elapsed time, thread IDs,
+account-flow actions, process shutdown attempts, session copy/swap/backup
+stages, and errors. Panic logs include source location and a stack trace;
+arbitrary panic payloads and third-party library messages are excluded.
+Session-file contents, passwords, and Riot tokens are never logged. Logs may
+include profile names and local paths. Logging failures appear in the console
+and do not abort account operations. Release builds compile logging out and
+do not create these files. Existing logs remain until rotated or removed.
+
+To watch the current debug log in PowerShell:
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\qSwitch\Logs\debug.log" -Encoding UTF8 -Tail 50 -Wait
+```
+
 Text input is adapted from the GPUI 0.3.0 input example, copyright the GPUI
 contributors, licensed under Apache-2.0. See LICENSES/GPUI-APACHE-2.0.txt.

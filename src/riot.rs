@@ -75,6 +75,7 @@ impl Product {
 pub struct Handle(HANDLE);
 
 pub fn show_error(message: &str) {
+    log::error!("ui.error message={message}");
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     let title: Vec<u16> = "qSwitch\0".encode_utf16().collect();
@@ -135,10 +136,21 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
 }
 
 pub fn store() -> io::Result<Store> {
-    Ok(Store::new(
+    let store = Store::new(
         known_folder(&FOLDERID_RoamingAppData)?.join("qSwitch/Profiles"),
         known_folder(&FOLDERID_LocalAppData)?.join("Riot Games/Riot Client/Data"),
-    ))
+    );
+    log::debug!(
+        "paths.ready active={} profiles={}",
+        store.active.display(),
+        store.root.display()
+    );
+    Ok(store)
+}
+
+#[cfg(debug_assertions)]
+pub fn debug_log_directory() -> io::Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_LocalAppData)?.join("qSwitch/Logs"))
 }
 
 fn client_path() -> io::Result<PathBuf> {
@@ -147,11 +159,16 @@ fn client_path() -> io::Result<PathBuf> {
     {
         let path = PathBuf::from(location).join("RiotClientServices.exe");
         if path.is_file() {
+            log::debug!("client.resolved source=registry path={}", path.display());
             return Ok(path);
         }
     }
     let fallback = PathBuf::from(FALLBACK_CLIENT);
     if fallback.is_file() {
+        log::debug!(
+            "client.resolved source=fallback path={}",
+            fallback.display()
+        );
         return Ok(fallback);
     }
     Err(io::Error::new(
@@ -193,12 +210,18 @@ fn processes(names: &[&str]) -> io::Result<Vec<(u32, String)>> {
 }
 
 fn close_processes() -> io::Result<()> {
-    close_processes_with(
+    log::debug!("processes.close.begin timeout_seconds=10");
+    let result = close_processes_with(
         || processes(RIOT_PROCESSES),
         terminate_process,
         Duration::from_secs(10),
         Duration::from_millis(100),
-    )
+    );
+    match &result {
+        Ok(()) => log::debug!("processes.close.complete"),
+        Err(error) => log::error!("processes.close.failed error={error}"),
+    }
+    result
 }
 
 fn terminate_process(id: u32) -> io::Result<()> {
@@ -235,8 +258,10 @@ fn close_processes_with(
             return Ok(());
         }
         let mut failures = vec![];
-        for (id, _) in &running {
+        for (id, name) in &running {
+            log::debug!("process.stop.request name={name} pid={id}");
             if let Err(error) = terminate(*id) {
+                log::warn!("process.stop.retry name={name} pid={id} error={error}");
                 failures.push((*id, error));
             }
         }
@@ -283,10 +308,13 @@ fn close_processes_with(
 }
 
 fn spawn_client(path: PathBuf, args: &[&str]) -> io::Result<()> {
-    Command::new(path)
+    // Arguments are only our fixed product flags, never credentials.
+    log::info!("client.spawn path={} args={args:?}", path.display());
+    let child = Command::new(path)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
+    log::debug!("client.spawned pid={}", child.id());
     Ok(())
 }
 
@@ -299,9 +327,18 @@ pub enum Operation {
 }
 
 pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
-    match operation {
+    let started = Instant::now();
+    let action = match &operation {
+        Operation::Save { .. } => "save",
+        Operation::Prepare => "prepare",
+        Operation::Launch { .. } => "launch",
+        Operation::Delete(_) => "delete",
+    };
+    log::info!("operation.begin action={action}");
+    let result = (|| match operation {
         Operation::Save { name, overwrite } => {
             crate::profiles::validate_name(&name)?;
+            log::info!("account.save profile={name:?} overwrite={overwrite}");
             let existing = store.existing(&name).map_err(|e| {
                 io::Error::new(
                     e.kind(),
@@ -333,6 +370,7 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
             Ok(format!("Saved profile {name}."))
         }
         Operation::Prepare => {
+            log::info!("account.prepare.begin");
             let client = client_path()?;
             close_processes()?;
             remove_tree(&store.active)?;
@@ -341,16 +379,22 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
         }
         Operation::Delete(name) => {
             store.profile(&name)?;
+            log::info!("account.delete profile={name:?}");
             close_processes()?;
             store.delete(&name)?;
             Ok(format!("Deleted profile {name}."))
         }
         Operation::Launch { name, product } => {
             store.profile(&name)?;
+            log::info!("game.launch profile={name:?} product={}", product.label());
             let client = client_path()?;
             close_processes()?;
             store.swap_in(&name)?;
             spawn_client(client, product.args())?;
+            log::info!(
+                "game.wait_start process={} timeout_seconds=180",
+                product.process()
+            );
             let deadline = Instant::now() + Duration::from_secs(180);
             while processes(&[product.process()])?.is_empty() {
                 if Instant::now() >= deadline {
@@ -364,11 +408,21 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 }
                 thread::sleep(Duration::from_millis(300));
             }
+            log::info!("game.started process={}", product.process());
             while !processes(&[product.process()])?.is_empty() {
                 thread::sleep(Duration::from_millis(500));
             }
+            log::info!(
+                "game.exited process={} flush_wait_seconds=2",
+                product.process()
+            );
             thread::sleep(Duration::from_secs(2));
+            log::info!("account.backup.begin profile={name:?}");
             let backup = store.backup(&name);
+            match &backup {
+                Ok(()) => log::info!("account.backup.complete profile={name:?}"),
+                Err(error) => log::error!("account.backup.failed profile={name:?} error={error}"),
+            }
             let cleanup = close_processes();
             match (backup, cleanup) {
                 (Ok(()), Ok(())) => Ok(format!(
@@ -385,7 +439,18 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 )),
             }
         }
+    })();
+    match &result {
+        Ok(_) => log::info!(
+            "operation.complete action={action} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => log::error!(
+            "operation.failed action={action} elapsed_ms={} error={error}",
+            started.elapsed().as_millis()
+        ),
     }
+    result
 }
 
 #[cfg(test)]

@@ -774,6 +774,7 @@ impl Switcher {
         window.on_window_should_close(cx, move |_, cx| {
             entity.update(cx, |view, cx| {
                 if view.busy {
+                    log::info!("ui.close.blocked reason=operation_in_progress");
                     view.status = "Keep qSwitch open until the operation and session backup finish. Close the game first if it is running.".into();
                     cx.notify();
                     false
@@ -785,12 +786,18 @@ impl Switcher {
 
     fn run(&mut self, operation: Option<Operation>, cx: &mut Context<Self>) {
         if self.busy {
+            log::warn!("ui.work.ignored reason=busy");
             return;
         }
         let Some(store) = self.store.clone() else {
             return;
         };
         self.busy = true;
+        log::debug!(
+            "ui.work.begin operation={} add_step={:?}",
+            operation.is_some(),
+            self.add_step
+        );
         self.error = false;
         self.status = match &operation {
             Some(Operation::Launch { name, product }) => format!(
@@ -822,6 +829,7 @@ impl Switcher {
                         })
                     }
                     Err(error) => {
+                        log::error!("ui.work.failed error={error}");
                         view.error = true;
                         view.status = error.to_string();
                     }
@@ -829,11 +837,18 @@ impl Switcher {
                 match list {
                     Ok(profiles) => view.profiles = profiles,
                     Err(error) => {
+                        log::error!("ui.profiles.list.failed error={error}");
                         view.error = true;
                         view.status
                             .push_str(&format!(" Could not list profiles: {error}"));
                     }
                 }
+                log::debug!(
+                    "ui.work.end add_step={:?} profiles={} error={}",
+                    view.add_step,
+                    view.profiles.len(),
+                    view.error
+                );
                 cx.notify();
             });
         })
@@ -842,9 +857,28 @@ impl Switcher {
     }
 
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!(
+            "ui.action name={} add_step={:?} busy={} confirmation={}",
+            match &action {
+                UiAction::Add => "add_account",
+                UiAction::SaveCurrent => "save_current_login",
+                UiAction::SignedIn => "signed_in",
+                UiAction::Save => "save_account",
+                UiAction::Prepare => "prepare_new_account",
+                UiAction::Delete(_) => "delete_profile",
+                UiAction::Launch(_, _) => "launch_game",
+                UiAction::Confirm => "confirm",
+                UiAction::Cancel => "cancel",
+                UiAction::Refresh => "refresh",
+            },
+            self.add_step,
+            self.busy,
+            self.pending.is_some()
+        );
         if self.busy
             || (self.pending.is_some() && !matches!(action, UiAction::Confirm | UiAction::Cancel))
         {
+            log::debug!("ui.action.ignored reason=busy_or_confirmation");
             return;
         }
         match action {
@@ -882,7 +916,7 @@ impl Switcher {
             UiAction::Save if self.add_step == AddAccountStep::Name => {
                 let name = match validate_name(&self.input.read(cx).content) {
                     Ok(name) => name,
-                    Err(error) => { self.error = true; self.status = error.to_string(); window.focus(&self.input.focus_handle(cx), cx); cx.notify(); return; }
+                    Err(error) => { log::warn!("account.name.rejected error={error}"); self.error = true; self.status = error.to_string(); window.focus(&self.input.focus_handle(cx), cx); cx.notify(); return; }
                 };
                 let overwrite = self.profiles.iter().any(|n| n.to_uppercase() == name.to_uppercase());
                 let operation = Operation::Save { name: name.clone(), overwrite };
@@ -897,8 +931,13 @@ impl Switcher {
             }
             UiAction::Launch(name, product) if self.add_step == AddAccountStep::Closed => self.run(Some(Operation::Launch { name, product }), cx),
             UiAction::Refresh if self.add_step == AddAccountStep::Closed => self.run(None, cx),
-            _ => return,
+            _ => { log::debug!("ui.action.ignored reason=inapplicable_step"); return; },
         }
+        log::debug!(
+            "ui.action.complete add_step={:?} confirmation={}",
+            self.add_step,
+            self.pending.is_some()
+        );
         cx.notify();
     }
 
@@ -1201,6 +1240,27 @@ impl Render for Switcher {
                         self.status
                     )),
             )
+            .when(cfg!(debug_assertions), |root| {
+                let location = crate::devlog::path()
+                    .map(|path| format!("DEV LOG / {}", path.display()))
+                    .unwrap_or_else(|| {
+                        "DEV LOG / unavailable; see the console for the logging error.".into()
+                    });
+                root.child(
+                    div()
+                        .id("dev-log")
+                        .role(gpui::Role::Paragraph)
+                        .aria_label(location.clone())
+                        .px_4()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(ink).opacity(0.16))
+                        .font_family("Consolas")
+                        .text_size(px(11.))
+                        .text_color(rgb(ink).opacity(0.62))
+                        .child(location),
+                )
+            })
     }
 }
 
@@ -1222,6 +1282,7 @@ pub fn open(cx: &mut App) {
         KeyBinding::new("end", End, Some("TextInput")),
     ]);
     cx.on_window_closed(|cx, _| {
+        log::info!("ui.window.closed remaining={}", cx.windows().len());
         if cx.windows().is_empty() {
             cx.quit();
         }

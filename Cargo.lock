@@ -3507,6 +3507,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "log",
  "tempfile",
  "unicode-segmentation",
  "windows-sys 0.101.0",
