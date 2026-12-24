@@ -630,7 +630,7 @@ impl Render for TextInput {
         div()
             .id("profile-name")
             .role(gpui::Role::TextInput)
-            .aria_label("Profile name")
+            .aria_label("Account name")
             .aria_value(self.content.clone())
             .aria_placeholder(self.placeholder.clone())
             .on_a11y_action(gpui::AccessibleAction::SetValue, {
@@ -697,6 +697,8 @@ use crate::{
 #[derive(Clone)]
 enum UiAction {
     Add,
+    SaveCurrent,
+    SignedIn,
     Save,
     Prepare,
     Delete(String),
@@ -706,12 +708,31 @@ enum UiAction {
     Refresh,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AddAccountStep {
+    #[default]
+    Closed,
+    Choose,
+    SignIn,
+    Name,
+}
+
+impl AddAccountStep {
+    fn after_operation(self, operation: &Operation, succeeded: bool) -> Self {
+        match (self, operation, succeeded) {
+            (Self::Choose, Operation::Prepare, true) => Self::SignIn,
+            (Self::Name, Operation::Save { .. }, true) => Self::Closed,
+            _ => self,
+        }
+    }
+}
+
 pub struct Switcher {
     focus: FocusHandle,
     store: Option<Store>,
     profiles: Vec<String>,
     input: Entity<TextInput>,
-    adding: bool,
+    add_step: AddAccountStep,
     pending: Option<(Operation, String)>,
     busy: bool,
     status: String,
@@ -725,7 +746,7 @@ impl Switcher {
         let input = cx.new(|cx| TextInput {
             focus_handle: cx.focus_handle().tab_stop(true),
             content: "".into(),
-            placeholder: "Profile name".into(),
+            placeholder: "Account name".into(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -742,7 +763,7 @@ impl Switcher {
             store,
             profiles: vec![],
             input,
-            adding: false,
+            add_step: AddAccountStep::Closed,
             pending: None,
             busy: false,
             status,
@@ -779,6 +800,7 @@ impl Switcher {
             Some(_) => "Working… Closing Riot processes and updating local session data.".into(),
             None => "Loading profiles…".into(),
         };
+        let completed_operation = operation.clone();
         // All process polling and filesystem work stays on the background executor.
         let task = cx.background_executor().spawn(async move {
             let result = operation.map(|op| riot::execute(&store, op)).transpose();
@@ -789,6 +811,9 @@ impl Switcher {
             let (result, list) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 view.busy = false;
+                if let Some(operation) = &completed_operation {
+                    view.add_step = view.add_step.after_operation(operation, result.is_ok());
+                }
                 match result {
                     Ok(message) => {
                         view.status = message.unwrap_or_else(|| {
@@ -817,29 +842,62 @@ impl Switcher {
     }
 
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy
+            || (self.pending.is_some() && !matches!(action, UiAction::Confirm | UiAction::Cancel))
+        {
             return;
         }
         match action {
-            UiAction::Add => { self.adding = true; window.focus(&self.input.focus_handle(cx), cx); }
-            UiAction::Cancel => { self.adding = false; self.pending = None; }
-            UiAction::Save => {
+            UiAction::Add if self.add_step == AddAccountStep::Closed => {
+                self.input.update(cx, |input, cx| {
+                    let length = input.content.encode_utf16().count();
+                    input.replace_text_in_range(Some(0..length), "", window, cx);
+                });
+                self.add_step = AddAccountStep::Choose;
+                self.error = false;
+                self.status = "Choose how to add a Riot account.".into();
+                window.focus(&self.focus, cx);
+            }
+            UiAction::SaveCurrent if self.add_step == AddAccountStep::Choose => {
+                self.add_step = AddAccountStep::Name;
+                self.error = false;
+                self.status = "Name your current Riot login, then choose Save account.".into();
+                window.focus(&self.input.focus_handle(cx), cx);
+            }
+            UiAction::SignedIn if self.add_step == AddAccountStep::SignIn => {
+                self.add_step = AddAccountStep::Name;
+                self.status = "Name the account you just signed into, then choose Save account.".into();
+                window.focus(&self.input.focus_handle(cx), cx);
+            }
+            UiAction::Cancel => {
+                if self.pending.take().is_none() {
+                    self.add_step = AddAccountStep::Closed;
+                }
+                if self.add_step == AddAccountStep::Name {
+                    window.focus(&self.input.focus_handle(cx), cx);
+                } else {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            UiAction::Save if self.add_step == AddAccountStep::Name => {
                 let name = match validate_name(&self.input.read(cx).content) {
                     Ok(name) => name,
-                    Err(error) => { self.error = true; self.status = error.to_string(); cx.notify(); return; }
+                    Err(error) => { self.error = true; self.status = error.to_string(); window.focus(&self.input.focus_handle(cx), cx); cx.notify(); return; }
                 };
                 let overwrite = self.profiles.iter().any(|n| n.to_uppercase() == name.to_uppercase());
                 let operation = Operation::Save { name: name.clone(), overwrite };
-                if overwrite { self.pending = Some((operation, format!("Overwrite profile {name} with the current Riot login? Its saved session will be replaced."))); }
-                else { self.adding = false; self.run(Some(operation), cx); }
+                window.focus(&self.focus, cx);
+                if overwrite { self.pending = Some((operation, format!("Overwrite saved account {name} with the current Riot login? Its saved session will be replaced."))); }
+                else { self.run(Some(operation), cx); }
             }
-            UiAction::Prepare => self.pending = Some((Operation::Prepare, "Close Riot Client and clear the active local login? Saved profiles stay intact. Log into the next account with Stay signed in checked, then add a profile. Do not click Sign Out.".into())),
-            UiAction::Delete(name) => self.pending = Some((Operation::Delete(name.clone()), format!("Close Riot processes and delete saved profile {name}? This removes its local session backup. The active Riot session stays intact."))),
+            UiAction::Prepare if self.add_step == AddAccountStep::Choose => self.pending = Some((Operation::Prepare, "Close Riot processes and clear the active local login to sign into another account? Saved accounts stay intact. If you have not saved the current login yet, cancel and choose Save current login first.".into())),
+            UiAction::Delete(name) if self.add_step == AddAccountStep::Closed => self.pending = Some((Operation::Delete(name.clone()), format!("Close Riot processes and delete saved profile {name}? This removes its local session backup. The active Riot session stays intact."))),
             UiAction::Confirm => {
-                if let Some((operation, _)) = self.pending.take() { self.adding = false; self.run(Some(operation), cx); }
+                if let Some((operation, _)) = self.pending.take() { window.focus(&self.focus, cx); self.run(Some(operation), cx); }
             }
-            UiAction::Launch(name, product) => self.run(Some(Operation::Launch { name, product }), cx),
-            UiAction::Refresh => self.run(None, cx),
+            UiAction::Launch(name, product) if self.add_step == AddAccountStep::Closed => self.run(Some(Operation::Launch { name, product }), cx),
+            UiAction::Refresh if self.add_step == AddAccountStep::Closed => self.run(None, cx),
+            _ => return,
         }
         cx.notify();
     }
@@ -913,8 +971,10 @@ impl Render for Switcher {
         let bg = if dark { 0x121316 } else { 0xf2f1ee };
         let ink = if dark { 0xf2f1ee } else { 0x101014 };
         let danger = if dark { 0xff6259 } else { 0xb3261e };
-        let available =
-            !self.busy && self.pending.is_none() && !self.adding && self.store.is_some();
+        let available = !self.busy
+            && self.pending.is_none()
+            && self.add_step == AddAccountStep::Closed
+            && self.store.is_some();
         let mut list = div()
             .id("profiles")
             .role(gpui::Role::List)
@@ -925,7 +985,7 @@ impl Render for Switcher {
             .border_x_1()
             .border_color(rgb(ink).opacity(0.16));
         if self.profiles.is_empty() {
-            list = list.child(div().p_8().child(div().text_size(px(30.)).child("No profiles yet.")).child(div().mt_4().text_color(rgb(ink).opacity(0.62)).child("Log into Riot Client with Stay signed in checked, then add your current profile.")));
+            list = list.child(div().p_8().child(div().text_size(px(30.)).child("No accounts yet.")).child(div().mt_4().text_color(rgb(ink).opacity(0.62)).child("Choose Add account to save your current login or sign into another Riot account.")));
         }
         for (index, name) in self.profiles.iter().enumerate() {
             let hue = [0x2f7bf5, 0xe8573f, 0x8b5cf6, 0xf2a516][index % 4];
@@ -1015,14 +1075,39 @@ impl Render for Switcher {
                             cx,
                         ))),
                 );
-        } else if self.adding {
-            panel = panel.role(gpui::Role::Dialog).aria_label("Add current profile").p_6().border_1().border_color(rgb(ink).opacity(0.4))
-                .child(div().text_size(px(24.)).child("Add current profile"))
-                .child("Save the currently logged-in Riot account. Keep Stay signed in checked; do not Sign Out.")
-                .child(self.input.clone())
-                .child(div().flex().gap_3()
-                    .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, true, dark, cx))
-                    .child(self.button("save", "SAVE PROFILE", UiAction::Save, true, dark, cx)));
+        } else if self.add_step != AddAccountStep::Closed {
+            panel = panel
+                .role(gpui::Role::Dialog)
+                .p_6()
+                .border_1()
+                .border_color(rgb(ink).opacity(0.4));
+            panel = match self.add_step {
+                AddAccountStep::Choose => panel
+                    .aria_label("Add account")
+                    .child(div().text_size(px(24.)).child("Add account"))
+                    .child("Already signed into the account you want? Save the current login. Otherwise, sign into another account through Riot Client.")
+                    .child(div().flex().flex_wrap().gap_3()
+                        .child(self.button("save-current", "SAVE CURRENT LOGIN", UiAction::SaveCurrent, !self.busy, dark, cx))
+                        .child(self.button("another-account", "LOG INTO ANOTHER ACCOUNT", UiAction::Prepare, !self.busy, dark, cx))
+                        .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, !self.busy, dark, cx))),
+                AddAccountStep::SignIn => panel
+                    .aria_label("Sign into Riot Client")
+                    .child(div().text_size(px(24.)).child("Sign into Riot Client"))
+                    .child("In the Riot Client window, log into your next account with Stay signed in checked. Then return here. Your saved accounts stay intact; do not click Sign Out.")
+                    .child(div().flex().flex_wrap().gap_3()
+                        .child(self.button("signed-in", "I'VE SIGNED IN", UiAction::SignedIn, !self.busy, dark, cx))
+                        .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, !self.busy, dark, cx))),
+                AddAccountStep::Name => panel
+                    .aria_label("Save account")
+                    .child(div().text_size(px(24.)).child("Save account"))
+                    .child("Give this Riot login a name. Stay signed in must be checked; saving closes Riot Client and captures the current login.")
+                    .when(!self.busy, |panel| panel.child(self.input.clone()))
+                    .when(self.busy, |panel| panel.child("Saving account…"))
+                    .child(div().flex().flex_wrap().gap_3()
+                        .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, !self.busy, dark, cx))
+                        .child(self.button("save", "SAVE ACCOUNT", UiAction::Save, !self.busy, dark, cx))),
+                AddAccountStep::Closed => panel,
+            };
         }
         div()
             .id("qswitch")
@@ -1076,20 +1161,12 @@ impl Render for Switcher {
                             .gap_3()
                             .child(self.button(
                                 "add",
-                                "ADD PROFILE",
+                                "ADD ACCOUNT",
                                 UiAction::Add,
                                 available,
                                 dark,
                                 cx,
                             ))
-                            .child(div().text_color(rgb(danger)).child(self.button(
-                                "prepare",
-                                "PREPARE FOR NEW ACCOUNT",
-                                UiAction::Prepare,
-                                available,
-                                dark,
-                                cx,
-                            )))
                             .child(self.button(
                                 "refresh",
                                 "REFRESH",
@@ -1171,4 +1248,35 @@ pub fn open(cx: &mut App) {
     })
     .detach();
     cx.activate(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resetting_waits_for_manual_sign_in() {
+        let step = AddAccountStep::Choose;
+        assert_eq!(step.after_operation(&Operation::Prepare, false), step);
+        let step = step.after_operation(&Operation::Prepare, true);
+        assert_eq!(step, AddAccountStep::SignIn);
+        let save = Operation::Save {
+            name: "Account B".into(),
+            overwrite: false,
+        };
+        assert_eq!(step.after_operation(&save, true), AddAccountStep::SignIn);
+    }
+
+    #[test]
+    fn failed_save_keeps_the_name_step_open_for_retry() {
+        for overwrite in [false, true] {
+            let save = Operation::Save {
+                name: "Main".into(),
+                overwrite,
+            };
+            let step = AddAccountStep::Name;
+            assert_eq!(step.after_operation(&save, false), step);
+            assert_eq!(step.after_operation(&save, true), AddAccountStep::Closed);
+        }
+    }
 }

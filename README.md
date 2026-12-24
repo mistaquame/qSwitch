@@ -9,9 +9,19 @@ The project pins Rust 1.100.0 because the latest published GPUI uses APIs
 that are unstable on 1.98.1. Rustup installs the project toolchain without
 changing your global default. Cargo.lock records the resolved dependencies.
 
-Log into Riot Client with **Stay signed in** checked, then choose **Add profile**.
-Use **Prepare for new account** to open a fresh local login before saving another
-account. Do not use Riot's **Sign Out** action: it revokes the saved token.
+Choose **Add account**, then pick one of these paths:
+
+- **Save current login**: name the account currently logged into Riot Client,
+  then choose **Save account**.
+- **Log into another account**: confirm clearing the active local login.
+  qSwitch opens Riot Client and keeps the setup flow open. Sign in with
+  **Stay signed in** checked, return to qSwitch, choose **I've signed in**,
+  then name and save the account.
+
+Save your current login before resetting it if you want to keep that account.
+Saved accounts are preserved during the reset. Failed operations keep the
+current setup step open for retry, and replacing an existing account requires
+confirmation. Do not use Riot's **Sign Out** action: it revokes the saved token.
 
 Launching closes Riot processes, swaps the selected session in, and tracks the
 game until it exits. Keep qSwitch open until its backup finishes. The app blocks

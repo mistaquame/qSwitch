@@ -267,7 +267,7 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
             close_processes()?;
             remove_tree(&store.active)?;
             spawn_client(client, &[])?;
-            Ok("Riot Client opened. Log in with Stay signed in checked, then add a profile. Do not click Sign Out.".into())
+            Ok("Riot Client opened. Log in with Stay signed in checked, then return to qSwitch and choose I've signed in. Do not click Sign Out.".into())
         }
         Operation::Delete(name) => {
             store.profile(&name)?;
