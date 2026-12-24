@@ -71,7 +71,7 @@ cursor. It is capped at 30 FPS, pauses while the window is minimized or inactive
 and is skipped when Windows reduced motion is enabled. Set
 `particles::ENABLED = false` in `src/particles.rs` to remove it entirely.
 
-The top-right profile caption shows the app version (`03 SAVED · v0.1.1`). At
+The top-right profile caption shows the app version (`03 SAVED · v0.1.2`). At
 startup qSwitch checks the public GitHub Releases API for the latest release. If
 a newer version exists, an update banner offers **Open release** (opens the
 release page in the default browser) or **Later**. The check sends no profile or

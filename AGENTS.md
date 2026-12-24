@@ -83,6 +83,7 @@ All operations below start by closing the Riot processes in the table and **wait
 | `src/ui.rs` | GPUI state/view: `Theme`, bundled font registration, stroke icons, title strip, profile list, dialogs, add/prepare/delete actions, busy + status/error display |
 | `src/particles.rs` | Optional interactive canvas particle background, its config/master switch (`ENABLED`), 30 FPS timer loop and mouse repulsion |
 | `assets/fonts/` | Bundled static fonts (Archivo, Inter, Instrument Serif Italic, Geist Mono); SIL OFL 1.1, see `LICENSES/FONTS-OFL-1.1.txt` |
+| `assets/icon.svg`, `assets/icon.ico`, `assets/icon.rc`, `build.rs` | App icon source and Windows executable resource, used by Explorer and the GPUI window |
 | `LICENSES/` | Third-party license texts (GPUI Apache-2.0, bundled fonts OFL 1.1) |
 | `Cargo.toml` | `gpui` (pin the 0.3.x minor), `winreg` for the registry lookup, `windows-sys` (or `windows`) for process control |
 
