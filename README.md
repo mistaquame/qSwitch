@@ -75,6 +75,10 @@ cargo test
 
 Tests use only synthetic data in temporary folders. Live account switching and
 game launches require the explicit manual verification in AGENTS.md.
+
+`.github/workflows/ci.yml` runs the same checks on a Windows runner for pushes,
+pull requests and `v*` tags. Pushing a `v*` tag also builds the release executable
+and creates or updates the GitHub Release with `qswitch.exe` attached.
 The UI follows DESIGN.md and bundles Archivo, Inter, Instrument Serif and Geist
 Mono in `assets/fonts` (SIL Open Font License 1.1; see
 `LICENSES/FONTS-OFL-1.1.txt`). If font registration fails at startup, the app
