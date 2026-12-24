@@ -52,6 +52,7 @@ struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    theme: Option<Theme>,
 }
 
 impl TextInput {
@@ -551,7 +552,7 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
-        let t = Theme::from_window(window);
+        let t = input.theme.unwrap_or_else(|| Theme::from_window(window));
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -633,7 +634,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::from_window(_window);
+        let t = self.theme.unwrap_or_else(|| Theme::from_window(_window));
         div()
             .id("profile-name")
             .role(gpui::Role::TextInput)
@@ -715,6 +716,8 @@ enum UiAction {
     Prepare,
     Delete(String),
     Launch(String, Product),
+    ChangeAccount(String, Product),
+    ToggleTheme,
     Confirm,
     Cancel,
     Refresh,
@@ -770,6 +773,8 @@ enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Sun,
+    Moon,
 }
 
 #[derive(Clone, Copy)]
@@ -952,6 +957,18 @@ fn font_mono() -> &'static str {
     }
 }
 
+fn restore_window(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        unsafe {
+            ShowWindowAsync(handle.hwnd.get() as _, SW_RESTORE);
+        }
+    }
+}
+
 fn focus_ring(color: u32) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: rgb(color).into(),
@@ -1082,6 +1099,43 @@ fn icon(kind: Icon, size: f32) -> impl IntoElement {
                     path.line_to(p(2., 14.));
                     path.close();
                 }
+                Icon::Sun => {
+                    for step in 0..=20 {
+                        let angle = step as f32 / 20. * std::f32::consts::TAU;
+                        let x = 8. + 3.2 * angle.cos();
+                        let y = 8. + 3.2 * angle.sin();
+                        if step == 0 {
+                            path.move_to(p(x, y));
+                        } else {
+                            path.line_to(p(x, y));
+                        }
+                    }
+                    path.close();
+                    for step in 0..8 {
+                        let angle = step as f32 / 8. * std::f32::consts::TAU;
+                        let (cos, sin) = (angle.cos(), angle.sin());
+                        path.move_to(p(8. + 5.6 * cos, 8. + 5.6 * sin));
+                        path.line_to(p(8. + 7.2 * cos, 8. + 7.2 * sin));
+                    }
+                }
+                Icon::Moon => {
+                    path.move_to(p(8., 2.));
+                    path.arc_to(
+                        point(px(4. * unit), px(4. * unit)),
+                        px(0.),
+                        false,
+                        false,
+                        p(14., 8.),
+                    );
+                    path.arc_to(
+                        point(px(6. * unit), px(6. * unit)),
+                        px(0.),
+                        true,
+                        true,
+                        p(8., 2.),
+                    );
+                    path.close();
+                }
             }
             if let Ok(path) = path.build() {
                 window.paint_path(path, window.text_style().color);
@@ -1112,6 +1166,34 @@ fn corner_tick(left: bool, color: gpui::Rgba) -> gpui::Div {
     }
 }
 
+fn launch_button(
+    active: Option<(&str, Product)>,
+    name: &str,
+    product: Product,
+) -> (UiAction, &'static str, Icon, bool) {
+    if active.is_some_and(|(active_name, active_product)| {
+        active_product == product && !active_name.eq_ignore_ascii_case(name)
+    }) {
+        (
+            UiAction::ChangeAccount(name.to_owned(), product),
+            "CHANGE ACCOUNT",
+            Icon::Refresh,
+            true,
+        )
+    } else {
+        let (label, icon) = match product {
+            Product::League => ("LAUNCH LEAGUE", Icon::Play),
+            Product::Valorant => ("LAUNCH VALORANT", Icon::Play),
+        };
+        (
+            UiAction::Launch(name.to_owned(), product),
+            label,
+            icon,
+            false,
+        )
+    }
+}
+
 fn confirm_meta(operation: &Operation) -> (&'static str, &'static str, Icon, bool) {
     match operation {
         Operation::Save {
@@ -1134,6 +1216,33 @@ fn confirm_meta(operation: &Operation) -> (&'static str, &'static str, Icon, boo
     }
 }
 
+struct DragGhost {
+    label: String,
+    position: Point<Pixels>,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .pl(self.position.x - px(40.))
+            .pt(self.position.y - px(18.))
+            .child(
+                div()
+                    .h(px(36.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(rgb(0x2d81ff))
+                    .bg(rgb(0x101014))
+                    .text_color(rgb(0xf2f1ee))
+                    .font_family(font_mono())
+                    .text_size(px(11.))
+                    .child(self.label.clone()),
+            )
+    }
+}
+
 pub struct Switcher {
     focus: FocusHandle,
     dialog_cancel_focus: FocusHandle,
@@ -1142,6 +1251,7 @@ pub struct Switcher {
     profiles: Vec<String>,
     avatars: HashMap<String, Arc<Path>>,
     levels: HashMap<String, u32>,
+    ranks: HashMap<String, String>,
     particles: Option<Entity<particles::ParticleField>>,
     input: Entity<TextInput>,
     input_error: Option<String>,
@@ -1149,11 +1259,21 @@ pub struct Switcher {
     pending: Option<(Operation, String)>,
     update: Option<AvailableUpdate>,
     busy: bool,
+    active_launch: Option<(String, Product)>,
+    launch_stop: Option<Arc<AtomicBool>>,
+    next_launch: Option<Operation>,
+    dark_mode: Option<bool>,
     status: String,
     error: bool,
 }
 
 impl Switcher {
+    fn theme(&self, window: &Window) -> Theme {
+        self.dark_mode
+            .map(Theme::from_appearance)
+            .unwrap_or_else(|| Theme::from_window(window))
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let dialog_cancel_focus = cx.focus_handle();
@@ -1169,6 +1289,7 @@ impl Switcher {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            theme: None,
         });
         let (store, status, error) = match riot::store() {
             Ok(store) => (Some(store), "Loading profiles…".into(), false),
@@ -1182,6 +1303,7 @@ impl Switcher {
             profiles: vec![],
             avatars: HashMap::new(),
             levels: HashMap::new(),
+            ranks: HashMap::new(),
             particles: (particles::ENABLED && !cx.reduce_motion())
                 .then(|| cx.new(|_| particles::ParticleField::new())),
             input,
@@ -1190,6 +1312,10 @@ impl Switcher {
             pending: None,
             update: None,
             busy: false,
+            active_launch: None,
+            launch_stop: None,
+            next_launch: None,
+            dark_mode: None,
             status,
             error,
         };
@@ -1248,7 +1374,13 @@ impl Switcher {
         log::debug!("ui.window.control action={control:?}");
         match control {
             WindowControl::Minimize => window.minimize_window(),
-            WindowControl::Maximize => window.zoom_window(),
+            WindowControl::Maximize => {
+                if window.is_maximized() {
+                    restore_window(window);
+                } else {
+                    window.zoom_window();
+                }
+            }
             WindowControl::Close => {
                 if self.allow_close(cx) {
                     window.remove_window();
@@ -1256,6 +1388,46 @@ impl Switcher {
             }
         }
         cx.notify();
+    }
+
+    fn theme_button(&self, t: Theme, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (label, icon_kind) = if t.dark {
+            ("Switch to light mode", Icon::Sun)
+        } else {
+            ("Switch to dark mode", Icon::Moon)
+        };
+        div()
+            .id("theme-toggle")
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .size(px(48.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_l_1()
+            .border_color(t.line())
+            .text_color(rgb(t.ink))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.invert_bg)).text_color(rgb(t.invert_fg)))
+            .focus_visible(move |s| {
+                s.border_color(rgb(t.accent_ink))
+                    .shadow(focus_ring(t.accent_ink))
+            })
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.act(UiAction::ToggleTheme, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        view.act(UiAction::ToggleTheme, window, cx);
+                    }
+                }),
+            )
+            .child(icon(icon_kind, 16.))
     }
 
     fn window_button(
@@ -1361,12 +1533,23 @@ impl Switcher {
             None => "Loading profiles…".into(),
         };
         let completed_operation = operation.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(Operation::Launch { name, product }) = &operation {
+            self.active_launch = Some((name.clone(), *product));
+            self.launch_stop = Some(stop.clone());
+        } else {
+            self.active_launch = None;
+            self.launch_stop = None;
+        }
         // All process polling and filesystem work stays on the background executor.
         let task = cx.background_executor().spawn(async move {
-            let result = operation.map(|op| riot::execute(&store, op)).transpose();
+            let result = operation
+                .map(|op| riot::execute(&store, op, &stop))
+                .transpose();
             let list = store.list();
             let mut avatars = HashMap::new();
             let mut levels = HashMap::new();
+            let mut ranks = HashMap::new();
             if let Ok(names) = &list {
                 for name in names {
                     match store.avatar_path(name) {
@@ -1387,16 +1570,31 @@ impl Switcher {
                             log::warn!("level.cached.unavailable profile={name:?} error={error}")
                         }
                     }
+                    match store.league_rank(name) {
+                        Ok(Some(rank)) => {
+                            ranks.insert(name.clone(), rank);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("rank.cached.unavailable profile={name:?} error={error}")
+                        }
+                    }
                 }
             }
-            (result, list, avatars, levels)
+            (result, list, avatars, levels, ranks)
         });
         cx.spawn(async move |entity, cx| {
-            let (result, list, avatars, levels) = task.await;
+            let (result, list, avatars, levels, ranks) = task.await;
             let _ = entity.update(cx, |view, cx| {
+                let succeeded = result.is_ok();
                 view.busy = false;
+                if matches!(&completed_operation, Some(Operation::Launch { .. })) {
+                    view.active_launch = None;
+                    view.launch_stop = None;
+                }
                 view.avatars = avatars;
                 view.levels = levels;
+                view.ranks = ranks;
                 if let Some(operation) = &completed_operation {
                     view.add_step = view.add_step.after_operation(operation, result.is_ok());
                 }
@@ -1422,6 +1620,13 @@ impl Switcher {
                             .push_str(&format!(" Could not list profiles: {error}"));
                     }
                 }
+                if succeeded {
+                    if let Some(next) = view.next_launch.take() {
+                        view.run(Some(next), cx);
+                    }
+                } else {
+                    view.next_launch = None;
+                }
                 log::debug!(
                     "ui.work.end add_step={:?} profiles={} error={}",
                     view.add_step,
@@ -1432,6 +1637,35 @@ impl Switcher {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn drop_profile(&mut self, dragged: &str, target: &str, cx: &mut Context<Self>) {
+        let Some(from) = self.profiles.iter().position(|name| name == dragged) else {
+            return;
+        };
+        let Some(to) = self.profiles.iter().position(|name| name == target) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let name = self.profiles.remove(from);
+        self.profiles.insert(to, name);
+        log::info!("profiles.reorder profile={dragged:?} target={target:?}");
+        if let Some(store) = &self.store {
+            match store.save_order(&self.profiles) {
+                Ok(()) => {
+                    self.error = false;
+                    self.status = "Profile order updated.".into();
+                }
+                Err(error) => {
+                    log::error!("profiles.order.save.failed error={error}");
+                    self.error = true;
+                    self.status = format!("Profile order changed, but could not be saved: {error}");
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -1446,6 +1680,8 @@ impl Switcher {
                 UiAction::Prepare => "prepare_new_account",
                 UiAction::Delete(_) => "delete_profile",
                 UiAction::Launch(_, _) => "launch_game",
+                UiAction::ChangeAccount(_, _) => "change_account",
+                UiAction::ToggleTheme => "toggle_theme",
                 UiAction::Confirm => "confirm",
                 UiAction::Cancel => "cancel",
                 UiAction::Refresh => "refresh",
@@ -1456,8 +1692,16 @@ impl Switcher {
             self.busy,
             self.pending.is_some()
         );
-        if self.busy
-            || (self.pending.is_some() && !matches!(action, UiAction::Confirm | UiAction::Cancel))
+        if (self.busy
+            && !matches!(
+                action,
+                UiAction::ChangeAccount(_, _) | UiAction::ToggleTheme
+            ))
+            || (self.pending.is_some()
+                && !matches!(
+                    action,
+                    UiAction::Confirm | UiAction::Cancel | UiAction::ToggleTheme
+                ))
         {
             log::debug!("ui.action.ignored reason=busy_or_confirmation");
             return;
@@ -1558,6 +1802,35 @@ impl Switcher {
             }
             UiAction::Launch(name, product) if self.add_step == AddAccountStep::Closed => {
                 self.run(Some(Operation::Launch { name, product }), cx)
+            }
+            UiAction::ChangeAccount(name, product)
+                if self.add_step == AddAccountStep::Closed
+                    && self.active_launch.as_ref().map(|(_, p)| *p) == Some(product) =>
+            {
+                if let Some(stop) = &self.launch_stop {
+                    log::info!(
+                        "game.switch.request profile={name:?} product={}",
+                        product.label()
+                    );
+                    stop.store(true, Ordering::Relaxed);
+                    self.next_launch = Some(Operation::Launch {
+                        name: name.clone(),
+                        product,
+                    });
+                    self.error = false;
+                    self.status = format!(
+                        "Closing {} and Riot Client to switch to {name}…",
+                        product.label()
+                    );
+                }
+            }
+            UiAction::ToggleTheme => {
+                let dark = !self.theme(window).dark;
+                self.dark_mode = Some(dark);
+                log::info!("ui.theme.toggle dark={dark}");
+                self.input.update(cx, |input, _| {
+                    input.theme = Some(Theme::from_appearance(dark))
+                });
             }
             UiAction::Refresh if self.add_step == AddAccountStep::Closed => self.run(None, cx),
             UiAction::OpenRelease => {
@@ -1664,6 +1937,9 @@ impl Switcher {
         let key_action = action.clone();
         let accessible_label = match &action {
             UiAction::Launch(name, product) => format!("Launch {} as {name}", product.label()),
+            UiAction::ChangeAccount(name, product) => {
+                format!("Change {} account to {name}", product.label())
+            }
             UiAction::Delete(name) => format!("Delete profile {name}"),
             _ => label.to_owned(),
         };
@@ -1784,6 +2060,7 @@ impl Switcher {
                     .child(div().flex_1())
                     .child(hud_label(count_label, t.faint())),
             )
+            .child(self.theme_button(t, cx))
             .child(self.window_button(WindowControl::Minimize, window, t, cx))
             .child(self.window_button(WindowControl::Maximize, window, t, cx))
             .child(self.window_button(WindowControl::Close, window, t, cx))
@@ -1846,11 +2123,38 @@ impl Switcher {
                     .child(name.to_owned()),
             );
         let name_column = match level {
-            Some(level) => name_column.child(hud_label(format!("LEAGUE LVL {level}"), t.muted())),
+            Some(level) => {
+                let meta = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(hud_label(format!("LEAGUE LVL {level}"), t.muted()));
+                let meta = match self.ranks.get(name) {
+                    Some(rank) => meta
+                        .child(
+                            div()
+                                .font_family(font_mono())
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_size(px(16.))
+                                .line_height(px(16.))
+                                .text_color(t.muted())
+                                .child("·"),
+                        )
+                        .child(hud_label(rank.to_uppercase(), t.muted())),
+                    None => meta,
+                };
+                name_column.child(meta)
+            }
             None => name_column,
         };
         div()
             .id(("profile", index))
+            .when(available, |row| {
+                let target = name.to_owned();
+                row.on_drop(cx.listener(move |view, dragged: &String, _, cx| {
+                    view.drop_profile(dragged, &target, cx);
+                }))
+            })
             .role(gpui::Role::ListItem)
             .aria_label(accessible_label)
             .group(group.clone())
@@ -1877,6 +2181,7 @@ impl Switcher {
             )
             .child(
                 div()
+                    .id(("profile-handle", index))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1888,6 +2193,17 @@ impl Switcher {
                     .font_family(font_mono())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(11.))
+                    .when(available, |handle| {
+                        handle.cursor_move().on_drag(
+                            name.to_owned(),
+                            |label: &String, position, _, cx| {
+                                cx.new(|_| DragGhost {
+                                    label: label.clone(),
+                                    position,
+                                })
+                            },
+                        )
+                    })
                     .child(format!("{:02}", index + 1)),
             )
             .child(
@@ -1900,7 +2216,18 @@ impl Switcher {
                     .child(avatar),
             )
             .child(name_column)
-            .child(
+            .child({
+                let active = self
+                    .active_launch
+                    .as_ref()
+                    .map(|(active_name, product)| (active_name.as_str(), *product));
+                let switch_ready = self.pending.is_none()
+                    && self.add_step == AddAccountStep::Closed
+                    && self.store.is_some();
+                let (league_action, league_label, league_icon, league_change) =
+                    launch_button(active, name, Product::League);
+                let (val_action, val_label, val_icon, val_change) =
+                    launch_button(active, name, Product::Valorant);
                 div()
                     .flex()
                     .flex_wrap()
@@ -1909,22 +2236,26 @@ impl Switcher {
                     .flex_shrink_0()
                     .child(self.button(
                         ("league", index),
-                        "LAUNCH LEAGUE",
-                        Some(Icon::Play),
+                        league_label,
+                        Some(league_icon),
                         ButtonKind::League,
-                        UiAction::Launch(name.to_owned(), Product::League),
-                        available,
+                        league_action,
+                        if league_change {
+                            switch_ready
+                        } else {
+                            available
+                        },
                         None,
                         t,
                         cx,
                     ))
                     .child(self.button(
                         ("valorant", index),
-                        "LAUNCH VALORANT",
-                        Some(Icon::Play),
+                        val_label,
+                        Some(val_icon),
                         ButtonKind::Valorant,
-                        UiAction::Launch(name.to_owned(), Product::Valorant),
-                        available,
+                        val_action,
+                        if val_change { switch_ready } else { available },
                         None,
                         t,
                         cx,
@@ -1939,8 +2270,8 @@ impl Switcher {
                         None,
                         t,
                         cx,
-                    )),
-            )
+                    ))
+            })
             .into_any_element()
     }
 
@@ -2411,7 +2742,7 @@ impl Switcher {
 
 impl Render for Switcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::from_window(window);
+        let t = self.theme(window);
         let available = !self.busy
             && self.pending.is_none()
             && self.add_step == AddAccountStep::Closed
@@ -2546,6 +2877,7 @@ impl Render for Switcher {
 
         let mut main = div()
             .relative()
+            .w_full()
             .flex_1()
             .min_h_0()
             .flex()
@@ -2740,5 +3072,35 @@ mod tests {
         assert_eq!(title, "Overwrite saved account");
         assert_eq!(label, "OVERWRITE ACCOUNT");
         assert!(destructive);
+    }
+
+    #[test]
+    fn active_product_buttons_offer_account_switch() {
+        let active = Some(("A", Product::League));
+        let (action, label, icon, change) = launch_button(active, "B", Product::League);
+        assert_eq!(label, "CHANGE ACCOUNT");
+        assert_eq!(icon, Icon::Refresh);
+        assert!(change);
+        assert!(matches!(
+            action,
+            UiAction::ChangeAccount(name, Product::League) if name == "B"
+        ));
+
+        let (action, label, _, change) = launch_button(active, "A", Product::League);
+        assert_eq!(label, "LAUNCH LEAGUE");
+        assert!(!change);
+        assert!(matches!(
+            action,
+            UiAction::Launch(name, Product::League) if name == "A"
+        ));
+
+        let (action, label, _, change) = launch_button(active, "B", Product::Valorant);
+        assert_eq!(label, "LAUNCH VALORANT");
+        assert!(!change);
+        assert!(matches!(
+            action,
+            UiAction::Launch(name, Product::Valorant) if name == "B"
+        ));
+        assert!(!launch_button(None, "B", Product::League).3);
     }
 }

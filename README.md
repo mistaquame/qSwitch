@@ -71,7 +71,7 @@ cursor. It is capped at 30 FPS, pauses while the window is minimized or inactive
 and is skipped when Windows reduced motion is enabled. Set
 `particles::ENABLED = false` in `src/particles.rs` to remove it entirely.
 
-The top-right profile caption shows the app version (`03 SAVED · v0.1.2`). At
+The top-right profile caption shows the app version (`03 SAVED · v0.2.0`). At
 startup qSwitch checks the public GitHub Releases API for the latest release. If
 a newer version exists, an update banner offers **Open release** (opens the
 release page in the default browser) or **Later**. The check sends no profile or
@@ -99,8 +99,8 @@ game launches require the explicit manual verification in AGENTS.md.
 `.github/workflows/ci.yml` runs the same checks on a Windows runner for pushes,
 pull requests and `v*` tags. Pushing a `v*` tag also builds the release executable
 and creates or updates the GitHub Release with `qswitch.exe` attached. Bump the
-version in `Cargo.toml` first and push the matching tag (for example `0.1.2` and
-`v0.1.2`) so the in-app update check compares versions correctly.
+version in `Cargo.toml` first and push the matching tag (for example `0.2.0` and
+`v0.2.0`) so the in-app update check compares versions correctly.
 The UI follows DESIGN.md and bundles Archivo, Inter, Instrument Serif and Geist
 Mono in `assets/fonts` (SIL Open Font License 1.1; see
 `LICENSES/FONTS-OFL-1.1.txt`). If font registration fails at startup, the app

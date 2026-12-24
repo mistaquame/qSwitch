@@ -417,13 +417,61 @@ impl Store {
         write_atomic(&path, level.to_string().as_bytes())
     }
 
-    pub fn clear_levels(&self, name: &str) -> io::Result<()> {
-        let path = self.league_level_path(name)?;
+    fn league_rank_path(&self, name: &str) -> io::Result<PathBuf> {
+        let name = validate_name(name)?;
+        Ok(self.levels_root()?.join(format!("{name}.rank")))
+    }
+
+    pub fn league_rank(&self, name: &str) -> io::Result<Option<String>> {
+        let path = self.league_rank_path(name)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 32 {
+            return Err(invalid("Invalid cached League rank."));
+        }
+        let rank = fs::read_to_string(&path)?.trim().to_owned();
+        if rank.is_empty()
+            || rank.len() > 32
+            || !rank.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')
+        {
+            return Err(invalid("Invalid cached League rank."));
+        }
+        Ok(Some(rank))
+    }
+
+    pub fn set_league_rank(&self, name: &str, rank: &str) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Cannot attach a rank to a missing profile."))?;
+        if rank.is_empty()
+            || rank.len() > 32
+            || !rank.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')
+        {
+            return Err(invalid("Invalid League rank."));
+        }
+        write_atomic(&self.league_rank_path(&name)?, rank.as_bytes())
+    }
+
+    pub fn clear_league_rank(&self, name: &str) -> io::Result<()> {
+        let path = self.league_rank_path(name)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn clear_levels(&self, name: &str) -> io::Result<()> {
+        let path = self.league_level_path(name)?;
+        let result = match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        let rank = self.clear_league_rank(name);
+        result.and(rank)
     }
     pub fn list(&self) -> io::Result<Vec<String>> {
         if !self.root.try_exists()? {
@@ -443,7 +491,45 @@ impl Store {
             }
         }
         names.sort_by_key(|s| s.to_lowercase());
+        if let Ok(order) = self.order_path().and_then(|path| {
+            if path.try_exists()? {
+                fs::read_to_string(path)
+            } else {
+                Ok(String::new())
+            }
+        }) {
+            let mut ordered = Vec::with_capacity(names.len());
+            for line in order.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(pos) = names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(line))
+                {
+                    ordered.push(names.remove(pos));
+                }
+            }
+            ordered.extend(names);
+            names = ordered;
+        }
         Ok(names)
+    }
+
+    fn order_path(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("profile-order.txt"))
+    }
+
+    pub fn save_order(&self, names: &[String]) -> io::Result<()> {
+        for name in names {
+            validate_name(name)?;
+        }
+        write_atomic(&self.order_path()?, names.join("\n").as_bytes())
     }
     pub fn existing(&self, name: &str) -> io::Result<Option<String>> {
         let name = validate_name(name)?;
@@ -598,9 +684,24 @@ mod tests {
         assert_eq!(store.league_level("Other").unwrap(), Some(12));
 
         store.set_league_level("Main", 500).unwrap();
+        store.set_league_rank("Main", "Emerald 1").unwrap();
+        store.set_league_rank("Other", "Gold 4").unwrap();
+        assert_eq!(
+            store.league_rank("main").unwrap().as_deref(),
+            Some("Emerald 1")
+        );
+        assert!(store.set_league_rank("Main", "../bad").is_err());
         store.delete("main").unwrap();
         assert_eq!(store.league_level("Main").unwrap(), None);
         assert_eq!(store.league_level("Other").unwrap(), Some(12));
+        assert_eq!(store.league_rank("Main").unwrap(), None);
+        assert_eq!(
+            store.league_rank("Other").unwrap().as_deref(),
+            Some("Gold 4")
+        );
+        fs::write(store.league_rank_path("Other").unwrap(), "x".repeat(40)).unwrap();
+        assert!(store.league_rank("Other").is_err());
+        store.clear_levels("Other").unwrap();
 
         fs::write(store.league_level_path("Other").unwrap(), "0").unwrap();
         assert!(store.league_level("Other").is_err());
@@ -620,6 +721,21 @@ mod tests {
         fs::write(store.active.join("nested/session"), "fixture-a").unwrap();
         (temp, store)
     }
+    #[test]
+    fn saved_order_survives_list_and_ignores_stale_names() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        store.save("Other", false).unwrap();
+        assert_eq!(store.list().unwrap(), vec!["Main", "Other"]);
+        store
+            .save_order(&["Other".into(), "Main".into(), "Missing".into()])
+            .unwrap();
+        assert_eq!(store.list().unwrap(), vec!["Other", "Main"]);
+        store.save("Added", false).unwrap();
+        assert_eq!(store.list().unwrap(), vec!["Other", "Main", "Added"]);
+        assert!(store.save_order(&["../escape".into()]).is_err());
+    }
+
     #[test]
     fn names() {
         for name in ["Main", " account", "Account B", "名前", "COM10"] {

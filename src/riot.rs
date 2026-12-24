@@ -4,8 +4,9 @@ use std::{
     fs,
     io::{self, Read},
     os::windows::{ffi::OsStringExt, process::CommandExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +52,7 @@ const VALORANT_ARGS: &[&str] = &[
 ];
 
 const RIOT_AVATAR_SESSION: &str = "/player-session-lifecycle/v1/session";
+const LEAGUE_RANKED_STATS: &str = "/lol-ranked/v1/current-ranked-stats";
 const ICON_HOST: &str = "ddragon.leagueoflegends.com";
 const UPDATE_HOST: &str = "api.github.com";
 const UPDATE_PATH: &str = "/repos/mistaquame/qSwitch/releases/latest";
@@ -236,7 +238,7 @@ struct LocalApi {
 fn parse_local_api(text: &str) -> io::Result<LocalApi> {
     let fields = text.trim().split(':').collect::<Vec<_>>();
     if fields.len() != 5
-        || ![RIOT_ELECTRON, RIOT_SERVICE].contains(&fields[0])
+        || ![RIOT_ELECTRON, RIOT_SERVICE, "LeagueClient"].contains(&fields[0])
         || fields[4] != "https"
     {
         return Err(io::Error::other("Unsupported Riot local API lockfile."));
@@ -282,23 +284,24 @@ fn summoner_level(bytes: &[u8]) -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("League level is not available for the signed-in account."))
 }
 
+fn read_lockfile(path: &Path) -> io::Result<LocalApi> {
+    let mut text = String::new();
+    fs::File::open(path)?.take(4097).read_to_string(&mut text)?;
+    if text.len() > 4096 {
+        return Err(io::Error::other("Local API lockfile is too large."));
+    }
+    parse_local_api(&text)
+}
+
 fn current_session() -> io::Result<Vec<u8>> {
     let lockfile =
         known_folder(&FOLDERID_LocalAppData)?.join("Riot Games/Riot Client/Config/lockfile");
-    let mut text = String::new();
-    fs::File::open(&lockfile)
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("Riot Client local API is unavailable: {e}"),
-            )
-        })?
-        .take(4097)
-        .read_to_string(&mut text)?;
-    if text.len() > 4096 {
-        return Err(io::Error::other("Riot local API lockfile is too large."));
-    }
-    let api = parse_local_api(&text)?;
+    let api = read_lockfile(&lockfile).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("Riot Client local API is unavailable: {e}"),
+        )
+    })?;
     if !processes(&[RIOT_SERVICE, RIOT_ELECTRON])?
         .iter()
         .any(|(pid, _)| *pid == api.pid)
@@ -322,6 +325,86 @@ fn current_icon() -> io::Result<u32> {
 fn current_league_level() -> io::Result<u32> {
     // Read only the level; never persist or log the response or credentials.
     summoner_level(&current_session()?)
+}
+
+fn process_path(id: u32) -> io::Result<PathBuf> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = Handle(raw);
+    let mut buffer = vec![0u16; 1024];
+    let mut len = buffer.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buffer.truncate(len as usize);
+    Ok(PathBuf::from(OsString::from_wide(&buffer)))
+}
+
+fn ranked_rank(bytes: &[u8]) -> io::Result<Option<String>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("Invalid League ranked metadata."))?;
+    let Some(queue) = value.pointer("/queueMap/RANKED_SOLO_5x5") else {
+        return Ok(None);
+    };
+    let tier = queue
+        .get("tier")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let tier = match tier.as_str() {
+        "IRON" => "Iron",
+        "BRONZE" => "Bronze",
+        "SILVER" => "Silver",
+        "GOLD" => "Gold",
+        "PLATINUM" => "Platinum",
+        "EMERALD" => "Emerald",
+        "DIAMOND" => "Diamond",
+        "MASTER" => "Master",
+        "GRANDMASTER" => "Grandmaster",
+        "CHALLENGER" => "Challenger",
+        _ => return Ok(None),
+    };
+    let division = match queue
+        .get("division")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+    {
+        "I" => " 1",
+        "II" => " 2",
+        "III" => " 3",
+        "IV" => " 4",
+        _ => "",
+    };
+    Ok(Some(format!("{tier}{division}")))
+}
+
+fn current_league_rank() -> io::Result<Option<String>> {
+    let running = processes(&["LeagueClient", "LeagueClientUx"])?;
+    let (pid, _) = running
+        .first()
+        .ok_or_else(|| io::Error::other("League Client is not running."))?;
+    let mut lockfile = process_path(*pid)?;
+    lockfile.set_file_name("lockfile");
+    let api = read_lockfile(&lockfile).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("League Client local API is unavailable: {e}"),
+        )
+    })?;
+    if !running.iter().any(|(pid, _)| *pid == api.pid) {
+        return Err(io::Error::other("League Client API PID mismatch."));
+    }
+    let bytes = http_get(
+        "127.0.0.1",
+        api.port,
+        LEAGUE_RANKED_STATS,
+        Some(&api.password),
+        256 * 1024,
+    )?;
+    // Read only the rank; never persist or log the response or credentials.
+    ranked_rank(&bytes)
 }
 
 fn version_parts(text: &str) -> Option<(u64, u64, u64)> {
@@ -465,7 +548,7 @@ fn update_avatar(store: &Store, name: &str, icon: Option<u32>, clear_previous: b
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
     League,
     Valorant,
@@ -745,7 +828,7 @@ pub enum Operation {
     Delete(String),
 }
 
-pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
+pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Result<String> {
     let started = Instant::now();
     let action = match &operation {
         Operation::Save { .. } => "save",
@@ -825,6 +908,14 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
             );
             let deadline = Instant::now() + Duration::from_secs(180);
             while processes(&[product.process()])?.is_empty() {
+                if stop.load(Ordering::Relaxed) {
+                    log::info!("game.switch before_start=1 profile={name:?}");
+                    close_processes()?;
+                    return Ok(format!(
+                        "Cancelled {} launch to switch accounts before it started.",
+                        product.label()
+                    ));
+                }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -845,7 +936,16 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
             let mut league_level = None;
             let mut league_level_error = None;
             let mut next_level_try = capture_level.then(Instant::now);
+            let mut league_rank = None;
+            let mut rank_captured = false;
+            let mut league_rank_error = None;
+            let mut next_rank_try = capture_level.then(Instant::now);
             while !processes(&[product.process()])?.is_empty() {
+                if stop.load(Ordering::Relaxed) {
+                    log::info!("game.switch close_running=1 profile={name:?}");
+                    close_processes()?;
+                    break;
+                }
                 let now = Instant::now();
                 if icon.is_none() && now >= next_icon_try {
                     if let Ok(id) = current_icon() {
@@ -867,6 +967,23 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                         Err(error) => {
                             league_level_error = Some(error);
                             next_level_try = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                    }
+                }
+                if let Some(next_try) = next_rank_try
+                    && now >= next_try
+                {
+                    match current_league_rank() {
+                        Ok(rank) => {
+                            log::debug!("rank.metadata.ready game=League rank={rank:?}");
+                            league_rank = rank;
+                            rank_captured = true;
+                            league_rank_error = None;
+                            next_rank_try = Some(Instant::now() + Duration::from_secs(60));
+                        }
+                        Err(error) => {
+                            league_rank_error = Some(error);
+                            next_rank_try = Some(Instant::now() + Duration::from_secs(5));
                         }
                     }
                 }
@@ -904,6 +1021,12 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
             {
                 log::warn!("level.metadata.unavailable game=League error={error}");
             }
+            if capture_level
+                && !rank_captured
+                && let Some(error) = &league_rank_error
+            {
+                log::warn!("rank.metadata.unavailable game=League error={error}");
+            }
             log::info!("account.backup.begin profile={name:?}");
             let backup = store.backup(&name);
             match &backup {
@@ -922,6 +1045,20 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                         ),
                         Err(error) => {
                             log::warn!("level.save.failed profile={name:?} error={error}")
+                        }
+                    }
+                }
+                if capture_level && rank_captured {
+                    let result = match &league_rank {
+                        Some(rank) => store.set_league_rank(&name, rank),
+                        None => store.clear_league_rank(&name),
+                    };
+                    match result {
+                        Ok(()) => log::debug!(
+                            "rank.save.complete profile={name:?} game=League rank={league_rank:?}"
+                        ),
+                        Err(error) => {
+                            log::warn!("rank.save.failed profile={name:?} error={error}")
                         }
                     }
                 }
@@ -963,6 +1100,12 @@ mod tests {
     fn avatar_metadata_and_lockfile_are_validated_without_echoing_secrets() {
         let api = parse_local_api("Riot Client:123:456:fixture-password:https").unwrap();
         assert_eq!((api.pid, api.port), (123, 456));
+        assert_eq!(
+            parse_local_api("LeagueClient:123:456:fixture-password:https")
+                .unwrap()
+                .port,
+            456
+        );
         for value in [
             "Riot Client:0:456:fixture-password:https",
             "Riot Client:123:0:fixture-password:https",
@@ -1011,6 +1154,37 @@ mod tests {
             .is_err()
         );
         assert!(parse_latest_release(b"not json", "0.1.0").is_err());
+    }
+
+    #[test]
+    fn league_rank_metadata_is_parsed_without_echoing_payload() {
+        assert_eq!(
+            ranked_rank(br#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"EMERALD","division":"I"}}}"#)
+                .unwrap()
+                .as_deref(),
+            Some("Emerald 1")
+        );
+        assert_eq!(
+            ranked_rank(br#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"MASTER"}}}"#)
+                .unwrap()
+                .as_deref(),
+            Some("Master")
+        );
+        assert_eq!(
+            ranked_rank(br#"{"queueMap":{"RANKED_FLEX_SR":{"tier":"GOLD","division":"IV"}}}"#)
+                .unwrap(),
+            None
+        );
+        assert_eq!(ranked_rank(br#"{"queueMap":{}}"#).unwrap(), None);
+        for payload in [
+            &br#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"not-for-logging"}}}"#[..],
+            &br#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"EMERALD","division":"not-for-logging"}}}"#
+                [..],
+        ] {
+            let result = ranked_rank(payload).unwrap();
+            assert!(result.is_none() || !result.unwrap().contains("not-for-logging"));
+        }
+        assert!(ranked_rank(b"not json").is_err());
     }
 
     #[test]

@@ -42,7 +42,7 @@ Rules:
 - Focus: `2px solid accent-ink` ring drawn as a spread shadow with zero blur (never remove focus rings; it must not shift layout).
 - Hover inversion: background becomes `invert-bg`, text/icon becomes `invert-fg`.
 - Status bar / chrome stay opaque `bg` with `1px line` rules; no blur or translucency is required.
-- Dark mode swaps automatically with the OS theme via `Theme::from_window` in `src/ui.rs`; there is no manual theme toggle.
+- Dark mode defaults to the OS theme via `Theme::from_window` in `src/ui.rs`; the titlebar sun/moon button toggles light/dark for the current session.
 
 ### Accent hues (per-profile / per-app)
 
@@ -96,7 +96,7 @@ Scale observed on the site:
 - Content max width `1280px`, centered, with `1px` vertical `line` borders on the left/right (the frame is visible on desktop).
 - Gutter padding: `24px` (`px-6`) on small, `40px` (`px-10`) from md.
 - qSwitch's `48px` title strip is a full-width bar with bottom `1px line` border: left-aligned logo mark (`18px` outlined square with an `8px` accent-blue square in the bottom-right), `Archivo` `qSwitch` wordmark, a hairline divider, the `RIOT ACCOUNT PROFILES` HUD label, and the saved count (`03 SAVED`) before the three `48×48px` window controls. Window controls are cells separated by `1px line` borders; Close inverts to `danger`/`on-danger` on hover.
-- The centered content frame holds a `32px` eyebrow bar with bottom `1px line` border: `01 / PROFILES` on the left and a factual mono caption (`03 SAVED · v0.1.2`) on the right. Section numbers and captions use `faint`; the version comes from `CARGO_PKG_VERSION`.
+- The centered content frame holds a `32px` eyebrow bar with bottom `1px line` border: `01 / PROFILES` on the left and a factual mono caption (`03 SAVED · v0.2.0`) on the right. Section numbers and captions use `faint`; the version comes from `CARGO_PKG_VERSION`.
 - Full-bleed horizontal `1px line` rules separate sections. At the frame's top corners, registration **ticks** (`11×11px`, drawn by `1×11px` and `11×1px` lines in `line-strong`) sit flush over the rails.
 - Vertical rhythm is generous: hero padding `32px` top / `24px` bottom / `40px` horizontal; list rows `18px` vertical padding with `1px line` dividers; grid gaps are `1px` because borders serve as separators. Cards sit flush in a bordered grid rather than floating.
 - Hit targets: buttons and window controls are `48px` tall; rows wrap actions onto another line on narrow windows.
@@ -164,7 +164,7 @@ Scale observed on the site:
 
 - Plain, confident, technical. Short declarative sentences, no exclamation marks, no marketing fluff.
 - Sentence case for headings and body; UPPERCASE only in HUD labels/buttons/chips.
-- Labels are concrete and match what happens: "Add account", "Save current login", "Log into another account", "Prepare new account", "Delete profile", "Launch League", "Launch Valorant", and action-specific confirmation buttons like "DELETE PROFILE" / "OVERWRITE ACCOUNT". Captions are factual mono metadata (`03 SAVED · v0.1.2`, `LEAGUE LVL 472`); don't invent timestamps, levels or statuses for accounts without recorded data.
+- Labels are concrete and match what happens: "Add account", "Save current login", "Log into another account", "Prepare new account", "Delete profile", "Launch League", "Launch Valorant", and action-specific confirmation buttons like "DELETE PROFILE" / "OVERWRITE ACCOUNT". Captions are factual mono metadata (`03 SAVED · v0.2.0`, `LEAGUE LVL 472`); don't invent timestamps, levels or statuses for accounts without recorded data.
 - Keep error text specific and actionable in `danger`, never vague ("Riot Client is running — close it and try again").
 
 ## Anti-patterns (do not ship)

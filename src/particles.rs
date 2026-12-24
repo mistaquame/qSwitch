@@ -119,6 +119,8 @@ impl ParticleField {
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
         let size_changed = self.bounds.size != bounds.size;
+        let old_width = self.bounds.size.width.as_f32();
+        let old_height = self.bounds.size.height.as_f32();
         self.bounds = bounds;
         let width = bounds.size.width.as_f32();
         let height = bounds.size.height.as_f32();
@@ -129,8 +131,13 @@ impl ParticleField {
             self.populate(width, height);
         } else if size_changed {
             for particle in &mut self.particles {
-                particle.x = particle.x.rem_euclid(width);
-                particle.y = particle.y.rem_euclid(height);
+                if old_width > 0.0 && old_height > 0.0 {
+                    particle.x = (particle.x * width / old_width).rem_euclid(width);
+                    particle.y = (particle.y * height / old_height).rem_euclid(height);
+                } else {
+                    particle.x = particle.x.rem_euclid(width);
+                    particle.y = particle.y.rem_euclid(height);
+                }
             }
         }
     }
@@ -328,6 +335,20 @@ mod tests {
                 && particle.opacity >= 0.15
                 && particle.opacity <= 0.35
         }));
+    }
+
+    #[test]
+    fn resizing_rescales_particles_across_new_bounds() {
+        let mut field = placed_field(ParticleConfig {
+            count: 1,
+            base_speed: 0.0,
+            ..Default::default()
+        });
+        field.particles[0].x = 50.0;
+        field.particles[0].y = 75.0;
+        field.set_bounds(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))));
+        assert_eq!(field.particles[0].x, 100.0);
+        assert_eq!(field.particles[0].y, 150.0);
     }
 
     #[test]

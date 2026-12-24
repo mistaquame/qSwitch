@@ -12,6 +12,7 @@ The behavioral reference is the Playnite C# plugin at `F:\Programmiershit\hermes
 - **Add profile** captures the currently logged-in Riot session as a named profile.
 - **Prepare for new account** safely resets the active local Riot login so the user can log into another account.
 - **Delete profile** removes a saved profile after confirmation.
+- Drag a profile's number badge onto another row to reorder profiles; the order is saved in `profile-order.txt` beside `Profiles\` and numbers renumber to match.
 - One native executable. No Playnite, no Godot, no Electron/WebView, no background service. Windows only.
 
 ## Riot integration contract
@@ -53,13 +54,14 @@ All operations below start by closing the Riot processes in the table and **wait
    - Replace active `Data` with the profile folder's contents (delete active `Data`, copy profile → active). If the swap fails, stop and report — never launch with the wrong session.
    - Spawn `RiotClientServices.exe` with the product's launch arguments.
    - Wait for the game process (`LeagueClient` or `VALORANT-Win64-Shipping`) to appear, then track it until exit. Time out with a clear error if the game never starts.
-   - While the game runs, capture the League icon from Riot Client's loopback session API. For League launches only, also poll the account's `summoner_level` there (capture takes priority after game exit, before Riot Client disappears). Do not record levels for games that never started.
+   - While the launched product's game is open, that product's profile buttons become **CHANGE ACCOUNT** instead of being greyed out: pressing one closes the running game and Riot Client, backs up the current profile, and launches the selected profile's game once cleanup finishes. Other actions stay disabled until the game exits.
+   - While the game runs, capture the League icon and `summoner_level` from Riot Client's loopback session API; for League launches only, also poll the League Client's local API (`/lol-ranked/v1/current-ranked-stats`) for the Solo/Duo tier and division. Do not record metadata for games that never started.
 
 4. **Backup on game exit**
    - After the tracked game process exits, wait ~2s for Riot to flush its session files, then copy active `Data` → `Profiles\<name>` (overwriting the old backup).
    - Then kill the remaining Riot processes (reference does this as cleanup).
    - Only back up into the profile that was launched. A failed backup must be shown to the user, not swallowed.
-   - After a successful backup, save the latest captured League icon and (for League launches) the latest captured League level as numeric metadata under `qSwitch\Avatars` and `qSwitch\Levels`. Deleting a profile clears both; overwriting a profile clears the old level because the new session has not started League.
+   - After a successful backup, save the latest captured League icon and (for League launches) the latest captured League level and Solo/Duo rank under `qSwitch\Avatars` and `qSwitch\Levels`. Deleting a profile clears all of them; overwriting a profile clears the old level and rank because the new session has not started League. The UI shows the rank after the level, e.g. `LEAGUE LVL 472 · EMERALD 1`, when available.
    - If qSwitch is closed while a game is still running, backup cannot happen; warn on quit or keep the app alive until backup completes.
 
 5. **Delete profile**
@@ -68,7 +70,7 @@ All operations below start by closing the Riot processes in the table and **wait
 ### Safety and data rules
 
 - **Profile names become folder names.** Trim whitespace; reject empty names, `.`/`..`, control characters, any of `<>:"/\|?*`, trailing dots/spaces, and Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Compare names case-insensitively. Reject rather than silently sanitize, so the user can see what will be stored.
-- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures. Cached avatars and `Levels/` metadata live outside `Profiles/` and must contain only image/numeric metadata, never credentials or raw API responses.
+- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures. Cached avatars and `Levels/` metadata live outside `Profiles/` and must contain only image/numeric/rank metadata, never credentials or raw API responses.
 - Don't delete the active `Data` folder unless it is immediately replaced from a valid saved profile, or the user confirmed "Prepare for new account".
 - Avoid destroying a good profile backup with a half-finished copy: copy into a temp directory next to the target and swap/replace only on success. If replacing fails, leave the previous backup intact.
 - Long-running work (process waits, recursive copies, polling for game exit) runs off the GPUI UI thread; disable the action buttons while busy so two operations can't interleave.

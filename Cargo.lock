@@ -3503,13 +3503,14 @@ dependencies = [
 
 [[package]]
 name = "qswitch"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
  "log",
+ "raw-window-handle",
  "serde_json",
  "tempfile",
  "unicode-segmentation",
