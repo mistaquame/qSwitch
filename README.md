@@ -30,10 +30,11 @@ blocked process manually and retry. If Riot was started as administrator,
 qSwitch needs matching permissions to close it.
 
 Profile pictures use League summoner icons. qSwitch reads the icon ID from the
-signed-in Riot Client before closing it to save a profile, then caches the public
-PNG from Riot's Data Dragon CDN. League does not need to be running. Existing
-profiles get an icon when saved again, or after a tracked game exits. If the
-lookup or download is unavailable, the session operation still completes and
+signed-in Riot Client before closing it to save a profile, and during a tracked
+game launch while the game is still running, then caches the public PNG from
+Riot's Data Dragon CDN. League does not need to be running to save a profile.
+Existing profiles get an icon when saved again, or after a tracked game exits. If
+the lookup or download is unavailable, the session operation still completes and
 qSwitch uses a cached icon or numbered placeholder. An overwritten profile does not keep the
 previous account's icon when the new account's icon cannot be obtained.
 
@@ -52,6 +53,9 @@ minutes produces an error; check login prompts or updates in Riot Client.
 The app-drawn title strip contains Minimize, Maximize/Restore and Close controls.
 Drag the label area to move the window, or double-click it to maximize/restore.
 The Close control uses the same operation/backup guard as normal Windows closure.
+Dialogs can be dismissed with Escape or Cancel; scrim clicks cancel as well. The
+account-name field shows validation errors inline, and confirmation buttons name
+the action they perform.
 
 Profiles are stored in the user's Windows Roaming AppData under
 `qSwitch/Profiles`. They contain live session credentials: keep this folder
@@ -71,7 +75,10 @@ cargo test
 
 Tests use only synthetic data in temporary folders. Live account switching and
 game launches require the explicit manual verification in AGENTS.md.
-The UI follows DESIGN.md using its permitted Segoe UI and Consolas fallbacks.
+The UI follows DESIGN.md and bundles Archivo, Inter, Instrument Serif and Geist
+Mono in `assets/fonts` (SIL Open Font License 1.1; see
+`LICENSES/FONTS-OFL-1.1.txt`). If font registration fails at startup, the app
+falls back to Segoe UI, Georgia and Consolas.
 
 Debug builds (`cargo run` or `target/debug/qswitch.exe`) write to the console
 and `%LOCALAPPDATA%\qSwitch\Logs\debug.log`. The app shows the exact log path

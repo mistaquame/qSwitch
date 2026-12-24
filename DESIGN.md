@@ -7,10 +7,10 @@ Visual direction derived from [getartcraft.com](https://getartcraft.com/) (token
 1. **Warm paper, not pure white.** Light surfaces are a bone/off-white (`#f2f1ee`); dark is graphite (`#121316`), never generic `#000` or cool slate.
 2. **Ink, not gray.** Text and borders derive from near-black `#101014` (or warm white in dark mode) at stepped opacities. Hierarchy comes from alpha, not extra hues.
 3. **Hairlines and square corners.** Every border is 1px. No rounded corners, no shadows on surfaces, no gradients except the subtle radial scrim behind the hero. Structure is drawn with lines, ticks and rails, not cards with elevation.
-4. **HUD frame language.** A centered `1280px` content frame with vertical `border-x` rails, full-bleed horizontal rules, sticky `01 / Section` eyebrow bars, and small registration ticks at frame corners. It reads like a drawing sheet or instrument panel.
+4. **HUD frame language.** A centered `1280px` content frame with vertical `border-x` rails, full-bleed horizontal rules, `01 / Section` eyebrow bars, and small registration ticks at frame corners. It reads like a drawing sheet or instrument panel.
 5. **Editorial type contrast.** Big, medium-weight, slightly stretched ``Archivo`` headlines with tight tracking; 17–18px ``Inter`` body copy in muted ink; rare ``Instrument Serif`` italic words for warmth; all metadata/controls in tiny, wide-tracked uppercase ``Geist Mono``.
 6. **One accent per subject.** A single blue (`#2d81ff`) marks selection/focus, while each app/tool gets its own `--app` hue used for its index chip, hover rule and accent words. Everything else stays paper + ink.
-7. **Motion is mechanical and quiet.** Hover states are instantaneous color inversions (120–150 ms), lifts/zooms are 300–500 ms ease-out, and there is no bounce or spring. Respect reduced motion.
+7. **Motion is mechanical and quiet.** Hover states are immediate color inversions, dialogs fade in `160ms` ease-in-out, and there is no bounce or spring. Respect reduced motion.
 8. **Both themes are first-class.** Light is the default brand impression; dark is an exact token swap that preserves contrast and accent legibility.
 
 ## Color tokens
@@ -32,14 +32,15 @@ Use these exact values. `rgba()` equivalents are fine in GPUI; preserve alpha ra
 | `accent-ink` | `#1659c4` | `#74aaff` | Accent text/icons, focus outline on light/dark |
 | `invert-bg` | `#101014` | `#ffffff` | Filled buttons, active nav item, hover inversion |
 | `invert-fg` | `#f2f1ee` | `#0b0b0c` | Text on `invert-bg` |
-| `danger` | `#b3261e` | `#ff6259` | Errors and destructive text |
+| `danger` | `#b3261e` | `#ff6259` | Errors, destructive text and fills |
+| `on-danger` | `#ffffff` | `#101014` | Text/icons on `danger` fills |
 
 Rules:
 - Selection: `accent` background, `#fff` text.
-- Focus: `2px solid accent-ink` outline, `2px` offset (never remove focus rings).
-- Hover inversion: background becomes `invert-bg`, text/icon becomes `invert-fg`; transition `background-color`/`color` `120ms linear`.
-- Status bar / chrome may use `bg` at ~95% opacity with backdrop blur (`sm`).
-- Dark mode should swap automatically with the OS theme; a manual Sun/Moon toggle that persists is optional.
+- Focus: `2px solid accent-ink` ring drawn as a spread shadow with zero blur (never remove focus rings; it must not shift layout).
+- Hover inversion: background becomes `invert-bg`, text/icon becomes `invert-fg`.
+- Status bar / chrome stay opaque `bg` with `1px line` rules; no blur or translucency is required.
+- Dark mode swaps automatically with the OS theme via `Theme::from_window` in `src/ui.rs`; there is no manual theme toggle.
 
 ### Accent hues (per-profile / per-app)
 
@@ -66,7 +67,7 @@ Each entity gets one hue family (`--app` for fills, index chips and rules; a dar
 | green | `#1f9d55` | `#136938` | — |
 | periwinkle | `#4e7bfb` | `#1659c4` | — |
 
-Use these sparingly: an index chip fill (`--app` background with `#000` text), one word in a title, the hover rule, and a status badge. Do not tint whole panels.
+Use these sparingly: an index chip fill (`--app` background with `#000` text), the avatar placeholder, the row hover rule and hover title color. Do not tint whole panels. qSwitch assigns `--app` by profile index from a six-hue cycle: blue, red-orange, violet, amber, crimson, lime.
 
 ## Typography
 
@@ -86,75 +87,71 @@ Scale observed on the site:
 - Buttons: `11px` mono **bold** uppercase tracking `0.12em`.
 - Footer/nav: `11px` mono uppercase `0.15em`.
 
-**Native GPUI note:** bundle `Archivo` (variable width axis preferred), `Inter`, `Instrument Serif` Italic and `Geist Mono` as app assets (all SIL OFL / open fonts via Google Fonts and Vercel); if bundling is skipped, degrade in that order to `Segoe UI` / `Consolas`. Do not substitute a rounded UI font.
+**Native GPUI note:** the fonts are bundled as static TTFs in `assets/fonts/` (`Archivo` Medium/SemiBold/Bold, `Inter` Regular/Medium/SemiBold, `InstrumentSerif-Italic`, `GeistMono` Medium/SemiBold; all SIL OFL 1.1, see `LICENSES/FONTS-OFL-1.1.txt`) and registered at startup with `cx.text_system().add_fonts` in `ui::open`. If registration fails, degrade to `Segoe UI` / `Georgia` / `Consolas`. Do not substitute a rounded UI font. GPUI 0.3 has no letter-spacing property, so HUD tracking comes from uppercase + weight rather than CSS `letter-spacing`.
 
 ## Layout and frame
 
 - Content max width `1280px`, centered, with `1px` vertical `line` borders on the left/right (the frame is visible on desktop).
 - Gutter padding: `24px` (`px-6`) on small, `40px` (`px-10`) from md.
-- Top navigation is a `48px` (`min-h-12`) sticky bar with bottom `1px line` border; items are full-height cells separated by `1px line` borders, labels in HUD mono. Active item is inverted (`invert-bg`/`invert-fg`); hover turns text from `muted` to `ink` or inverts the inner span.
-- Sections begin with a sticky eyebrow bar (`top: 48px`) with top/bottom `line` borders, `bg` at ~60% + blur: `NN / Title` left, a short factual caption right (hidden on small screens). Section numbers are `faint`.
-- Full-bleed horizontal `1px line` rules separate sections. At frame corners/column edges place `11×11px` registration **ticks** drawn by a `1×11px` and `11×1px` line in `line-strong`.
-- Vertical rhythm is generous: section padding `56px` mobile, `80px` desktop; grid gaps are `1px` because borders serve as separators. Cards sit flush in a bordered grid rather than floating.
-- Hit targets: primary buttons `48px` tall; icon buttons `48×48px`; small inline buttons `py-8px px-16px`.
+- qSwitch's `48px` title strip is a full-width bar with bottom `1px line` border: left-aligned logo mark (`18px` outlined square with an `8px` accent-blue square in the bottom-right), `Archivo` `qSwitch` wordmark, a hairline divider, the `RIOT ACCOUNT PROFILES` HUD label, and the saved count (`03 SAVED`) before the three `48×48px` window controls. Window controls are cells separated by `1px line` borders; Close inverts to `danger`/`on-danger` on hover.
+- The centered content frame holds a `32px` eyebrow bar with bottom `1px line` border: `01 / PROFILES` on the left and a factual mono caption (`03 SAVED · LOCAL ONLY`) on the right. Section numbers and captions use `faint`.
+- Full-bleed horizontal `1px line` rules separate sections. At the frame's top corners, registration **ticks** (`11×11px`, drawn by `1×11px` and `11×1px` lines in `line-strong`) sit flush over the rails.
+- Vertical rhythm is generous: hero padding `32px` top / `24px` bottom / `40px` horizontal; list rows `18px` vertical padding with `1px line` dividers; grid gaps are `1px` because borders serve as separators. Cards sit flush in a bordered grid rather than floating.
+- Hit targets: buttons and window controls are `48px` tall; rows wrap actions onto another line on narrow windows.
 - Radii: `0` everywhere.
 
 ## Components
 
 ### Buttons
-- **Primary**: `invert-bg` fill, `invert-fg` text, no border, square. Mono bold uppercase `11px`, tracking `0.12em`, icon 16px Lucide-style stroke icon, gap `8px`, height `48px`, horizontal padding `24px`. Hover: `opacity 0.8` (150ms). Press: slightly lower opacity, no scale bounce.
-- **Secondary / outline**: `bg` fill, `1px line-strong` border, `ink` text. Hover: becomes `invert-bg`/`invert-fg`, border goes transparent.
-- **Small/utility**: same typography, `padding 8px 16px`, no fixed height.
-- **Ghost**: mono HUD label in `muted`; hover `ink` or invert span. No rounded pills, no gradient buttons.
-- **Destructive** ("Prepare for new account", "Delete profile"): keep the same square mono button shape; use `danger` for destructive hover/text or a bordered outline button with `danger` text; primary destructive can use the `invert-bg` button with danger-colored icon. Confirm dialogs are mandatory.
+- **Primary**: `invert-bg` fill, `invert-fg` text, no border, square. Mono semibold uppercase `11px`, icon `16px` stroke glyph, gap `8px`, height `48px`, horizontal padding `24px`. Hover: `opacity 0.85`. Disabled: `opacity 0.42`, not focusable, and labeled "Unavailable while another action is active." for assistive tech.
+- **Secondary / outline**: `bg` fill, `1px line-strong` border, `ink` text. Hover: becomes `invert-bg`/`invert-fg`.
+- **Danger outline** (row Delete): `bg` fill, `danger` border and text, trash icon. Hover: `danger` fill with `on-danger` text/icon.
+- **Danger** (confirm dialogs): `danger` fill with `on-danger` text/icon, used for destructive confirmation actions.
+- **Destructive** actions: deleting a profile, overwriting an existing profile, and preparing a new account (clearing the active login) all require a confirmation dialog whose primary button uses an action-specific label (`DELETE PROFILE`, `OVERWRITE ACCOUNT`, `PREPARE NEW ACCOUNT`).
+- Focus on every enabled button is a `2px accent-ink` ring with no layout shift; Enter and Space activate focused buttons.
 
 ### HUD labels, chips and metadata
-- **HUD label**: mono 11px uppercase 0.15em, `muted` or `faint`; used for nav, eyebrow captions, metadata, status labels.
-- **Chip/badge**: square, `1px line` border, `bg-sunken` fill, `px 6px py 1px`, mono 10px medium uppercase tracking `0.1em`. Neutral chips use `muted`; app/status chips use `--app-ink`.
-- **Index chip**: `--app` fill, black bold mono label, `px 8px py 4px` (e.g. `01`, `02`).
-- **Status line**: one line of text, optionally prefixed by a tiny colored square or dot (no rounded glow). Errors use `danger`; busy state uses `muted` with the active tool's accent.
+- **HUD label**: mono `11px` medium/semibold uppercase, `muted` or `faint`; used for titlebar metadata, eyebrow bars, field labels, row metadata and status labels. GPUI does not expose CSS letter-spacing; uppercase + weight carries the HUD voice.
+- **Index chip**: `--app` fill, black semibold mono label, `24px` tall, `padding 0 8px` (e.g. `01`, `02`).
+- **Status bar**: full-width strip separated by a top `1px line` border, `40px` horizontal padding. A `8px` square precedes a HUD state label (`READY`, `BUSY`, `ERROR`) and a single Inter `13px` message. Errors use `danger` for square, label and message; busy uses `accent-ink` for square/label and `muted` for the message; ready is `muted`. It carries the `Status` role and exposes the message as its accessible label, so state changes are announced.
 
 ### Profile/list items (qSwitch adaptation)
-- Frame the list inside the bordered `1280px` rail; each profile is a row or square tile divided by `1px line`, background `bg`.
-- Row header: small mono index (`01`, `02`, ...) in `--app-ink` (assign a hue per profile), profile name in `30px` Archivo medium tracking `-0.03em`, last-saved metadata in HUD label `faint`.
-- Actions (League, Valorant launch) are compact square mono buttons (primary invert for the default/last-used product, outline for the other). Delete is a ghost/danger text button.
-- Hover: top edge reveals a `2px` accent rule (`--app`) scaling in from the left (`300ms`); title may pick up the `--app-ink` word treatment; avoid lift unless subtle (`-2px` max).
-- Header area: large Archivo title like "Profiles. One *switch*." (serif italic accent word optional), short Inter lead in `muted`, then primary actions **Add profile** (primary) and **Prepare for new account** (outline), plus status HUD label.
-- Empty state: central bordered box, eyebrow `00 / Profiles`, heading "No profiles yet.", one sentence in Inter `muted`, primary **Add profile** button.
+- Frame the list inside the bordered `1280px` rail; each profile is a full-width row divided by a `1px line`, background `bg`.
+- Row content: `24px` `--app` index chip, `52px` square avatar (cached League icon, or a `--app` placeholder with the index number), then the profile name in `26px` Archivo semibold with a `SAVED RIOT SESSION · LOCAL ONLY` HUD label beneath it, and a right-aligned action cluster: `LAUNCH LEAGUE` (primary invert), `LAUNCH VALORANT` (outline), `DELETE` (danger outline). Each launch/delete button has a `play`/`trash` stroke icon and an accessible label naming the profile.
+- Hover: row background switches to `bg-sunken`, the top edge reveals a `2px` `--app` rule, and the profile name picks up `--app-ink`. No lift or scale.
+- Header area: `38px` Archivo semibold "Profiles. One *switch*." with "switch" in `46px` Instrument Serif italic, an Inter `16px` lead in `muted`, then primary **ADD ACCOUNT** (`plus` icon) and outline **REFRESH** (`refresh` icon). The saved count also appears in the eyebrow bar and title strip.
+- Empty state: centered `bg-raised` bordered box (`max-width 520px`, `32px` padding), eyebrow `00 / ACCOUNTS`, heading "No accounts saved." in Archivo `30px`, one Inter `15px` sentence in `muted`, and a primary **ADD ACCOUNT** button.
 
 ### Inputs and dialogs
-- Inputs: square, `bg` or `bg-sunken` fill, `1px line` border, `12–14px` Inter; focus switches border to `line-strong` plus `2px accent-ink` outline offset `2px`; placeholder in `faint`. Labels are HUD mono above the field.
-- Dialogs: `bg-raised` square panel, `1px line` border, no rounded corners, max-width ~`28rem`; title in 24–30px Archivo medium; body Inter `muted`; action row right-aligned with square mono buttons. No drop shadow is required; if GPUI needs separation, use a `1px line-strong` border and a subtle dark scrim (`#00000040`).
+- Inputs: square, `bg-sunken` fill, `1px line` border, `15px` Inter with `24px` line height, `10px 12px` inner padding; focus switches border to `accent-ink` and adds the `2px accent-ink` ring; placeholder in `faint`. Labels are HUD mono above the field. Invalid account names show a `danger` inline message directly under the input as well as in the status bar; the error clears when the user edits the field.
+- Dialogs: `bg-raised` square panel, `1px line-strong` border, no rounded corners, `max-width 480px`, centered over a dark scrim covering the content area (`black` at `55%` in dark mode, `32%` in light). The action buttons behind the scrim are disabled while a dialog is open. The panel has a `32px` header bar (`NN / STEP` on the left, `qSWITCH · LOCAL` on the right) with bottom `1px line`, a padding-24 body with `26px` Archivo semibold title, Inter `15px` `muted` body and optional field, then a footer with top `1px line` and right-aligned wrapped mono buttons. On open, focus moves into the dialog (primary action, or the name input on the Name step); Escape, Cancel and scrim clicks close it; focus returns to the trigger/root. The panel fades in over `160ms` ease-in-out (skipped under reduced motion).
+- Step dialogs use `02 / ADD ACCOUNT`, `02 / ADD ACCOUNT · SIGN IN`, `02 / ADD ACCOUNT · NAME`, and confirmation dialogs use `02 / CONFIRM`. The Add flow's three actions are Cancel, `LOG INTO ANOTHER ACCOUNT` (danger outline), and `SAVE CURRENT LOGIN` (primary).
 - Menus/popovers: `bg-raised`, `1px line`, square, HUD mono items with hover invert.
 
 ### Navigation / title strip
-- A `48px` strip is enough for qSwitch: left-aligned logo mark + wordmark cell, centered/right HUD links or status, right-most primary "Add profile" as full-height invert button if appropriate. Keep 1px cell separators.
+- qSwitch's `48px` strip: logo mark, `qSwitch` wordmark, hairline divider, `RIOT ACCOUNT PROFILES` HUD label, saved count (`NO ACCOUNTS SAVED` or `03 SAVED`), then full-height `48×48px` Minimize / Maximize-Restore / Close cells separated by `1px line` borders. The left area is the window drag region with native snap-layout hit testing; window buttons remain reachable by click, Enter and Space.
 
 ### Icons
-- Lucide line icons, `2px` stroke, round caps/joins, `16px` in buttons, `20px` in headers/feature tiles. Flat, monochrome (`currentColor`).
+- `16px` monochrome stroke icons drawn on GPUI canvas (`2px` stroke, round caps/joins) in `src/ui.rs`: plus, refresh, play, trash, check, arrow-right, close, minimize, maximize, restore. They inherit the parent text color, so hover/focus color changes apply automatically. No icon font or external icon dependency is bundled.
 
 ## Motion
 
-- Color hover/inversion: `120–150ms linear`/`ease`.
-- Button opacity hover: `150ms`; press: instant.
-- Card/app top rule: `scale-x 0→1`, `300ms ease-out`.
-- Card icon lift `-4px` + image zoom `1.03`: `300–500ms ease-out`.
-- Wordmark/hero: letters can fade/assemble on launch (opacity + small translate/blur), ~600–900ms total, staggered; never block interaction.
-- Section reveals: subtle opacity/`translateY(12px)` on scroll, `~400–500ms`, once. In a desktop app this is optional; prefer none or a single window-content fade on launch.
-- **Reduced motion**: honor Windows "Show animations" off / `prefers-reduced-motion`: disable transforms and nonessential animation, keep only state changes.
-- Avoid: spring physics, overshoot, parallax, pulsing glow, skeleton shimmer, gradient text.
+- Hover inversions, status changes and row rule changes apply immediately; there are no interpolated hover transitions in the current GPUI build.
+- Dialogs fade in with `opacity 0→1` over `160ms` ease-in-out using GPUI's `with_animation`. GPUI automatically renders a single static frame when reduced motion is enabled (`App::reduce_motion`), so the dialog still appears without animating.
+- **Reduced motion**: honor Windows "Show animations" off; disable transforms and nonessential animation, keep only state changes. Test any new animation against a reduced-motion frame.
+- Avoid: spring physics, overshoot, parallax, pulsing glow, skeleton shimmer, gradient text. Hover feedback is color/opacity only; no lifts.
 
 ## Imagery and illustration
 
 - Product screenshots are framed flush at `16:10`, `1px line` below, on `bg-sunken`, with `cover` cropping. Hover zoom is `1.03` over `500ms`.
-- App icons are square 3D-ish rendered tiles with transparent backgrounds sitting half-over the image/body border (`-mt-9`), with a soft dark drop shadow; no circular avatars.
+- Profile avatars are square (`52px`) and bordered with a `1px line`; real League summoner icons are cached and cover-cropped, with a square `--app`-filled index placeholder when unavailable. No circular avatars.
 - Decorative story is minimal: flat geometric logo mark in accent blue (`#4e7bfb`), registration ticks, hairline grid, optional snow/scanline effect only where it earns its place. No stock photos, no glassmorphism cards.
 
 ## Voice and copy
 
 - Plain, confident, technical. Short declarative sentences, no exclamation marks, no marketing fluff.
 - Sentence case for headings and body; UPPERCASE only in HUD labels/buttons/chips.
-- Labels are concrete: "Add profile", "Prepare for new account", "Delete profile", "Launch League", "Launch Valorant". Captions can be factual mono metadata (`LEAGUE · LIVE`, `VALORANT · LIVE`, `SAVED 2 MIN AGO`).
+- Labels are concrete and match what happens: "Add account", "Save current login", "Log into another account", "Prepare new account", "Delete profile", "Launch League", "Launch Valorant", and action-specific confirmation buttons like "DELETE PROFILE" / "OVERWRITE ACCOUNT". Captions are factual mono metadata (`03 SAVED · LOCAL ONLY`, `SAVED RIOT SESSION · LOCAL ONLY`); don't invent timestamps or statuses.
 - Keep error text specific and actionable in `danger`, never vague ("Riot Client is running — close it and try again").
 
 ## Anti-patterns (do not ship)
@@ -169,8 +166,10 @@ Scale observed on the site:
 
 ## Quick token sheet for GPUI
 
+`Theme` and `APP_HUES` in `src/ui.rs` are the single source of truth for these tokens; add or change semantic colors there instead of inline hex values.
+
 ```rust
-// Light theme (dark swap in parentheses)
+// Light theme (dark value after //)
 Bg          = 0xf2f1ee    // dark 0x121316
 BgRaised    = 0xfaf9f7    // dark 0x101014
 BgSunken    = 0xe9e8e4    // dark 0x060607
@@ -185,6 +184,9 @@ AccentInk   = 0x1659c4    // dark 0x74aaff
 InvertBg    = 0x101014    // dark 0xffffff
 InvertFg    = 0xf2f1ee    // dark 0x0b0b0c
 Danger      = 0xb3261e    // dark 0xff6259
+OnDanger    = 0xffffff    // dark 0x101014
 Radius      = 0
 Border      = 1px Line / LineStrong
 ```
+
+Fonts are declared in `register_fonts` / `font_display`, `font_body`, `font_editorial` and `font_mono` in `src/ui.rs`. Focus rings use `focus_ring(color)` (2px spread shadow) so focusing never changes layout.

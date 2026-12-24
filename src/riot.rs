@@ -729,7 +729,18 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 thread::sleep(Duration::from_millis(300));
             }
             log::info!("game.started process={}", product.process());
+            // Direct-launch Riot Client can tear down its local API with the game, so
+            // capture the icon while the game is still running and only fall back at exit.
+            let mut icon = None;
+            let mut next_icon_try = Instant::now();
             while !processes(&[product.process()])?.is_empty() {
+                if icon.is_none() && Instant::now() >= next_icon_try {
+                    if let Ok(id) = current_icon() {
+                        log::debug!("avatar.metadata.ready icon_id={id}");
+                        icon = Some(id);
+                    }
+                    next_icon_try = Instant::now() + Duration::from_secs(5);
+                }
                 thread::sleep(Duration::from_millis(500));
             }
             log::info!(
@@ -737,7 +748,7 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 product.process()
             );
             thread::sleep(Duration::from_secs(2));
-            let icon = capture_icon();
+            let icon = icon.or_else(capture_icon);
             log::info!("account.backup.begin profile={name:?}");
             let backup = store.backup(&name);
             match &backup {

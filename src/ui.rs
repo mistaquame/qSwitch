@@ -1,16 +1,27 @@
 // Text editing adapted from GPUI 0.3.0 examples/input.rs (Apache-2.0).
-use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ops::Range,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, StyledImage, TextRun, UTF16Selection, UnderlineStyle, Window,
+    Animation, AnimationExt, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    GlobalElementId, KeyBinding, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, PathStyle, Pixels, Point, ShapedLine, SharedString,
+    StrokeOptions, Style, StyledImage, TextRun, UTF16Selection, UnderlineStyle, Window,
     WindowBounds, WindowOptions, actions, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 use unicode_segmentation::*;
 
-actions!(navigation, [NextControl, PreviousControl]);
+actions!(navigation, [NextControl, PreviousControl, CancelDialog]);
 
 actions!(
     text_input,
@@ -540,6 +551,7 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        let t = Theme::from_window(window);
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -548,7 +560,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    rgb(t.accent_ink),
                 )),
             )
         } else {
@@ -564,7 +576,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgb(0x2d81ff).opacity(0.35),
+                    rgb(t.accent).opacity(0.35),
                 )),
                 None,
             )
@@ -621,12 +633,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = matches!(
-            _window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        let ink = if dark { 0xf2f1ee } else { 0x101014 };
-        let bg = if dark { 0x060607 } else { 0xe9e8e4 };
+        let t = Theme::from_window(_window);
         div()
             .id("profile-name")
             .role(gpui::Role::TextInput)
@@ -645,9 +652,13 @@ impl Render for TextInput {
                 }
             })
             .border_1()
-            .border_color(rgb(ink))
-            .focus(|s| s.border_color(rgb(0x2d81ff)).border_2())
-            .text_color(rgb(ink))
+            .border_color(t.line())
+            .focus(move |s| {
+                s.border_color(rgb(t.accent_ink))
+                    .shadow(focus_ring(t.accent_ink))
+            })
+            .text_color(rgb(t.ink))
+            .font_family(font_body())
             .flex()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
@@ -669,15 +680,15 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(rgb(bg))
-            .line_height(px(30.))
-            .text_size(px(16.))
+            .bg(rgb(t.bg_sunken))
+            .line_height(px(24.))
+            .text_size(px(15.))
             .child(
                 div()
-                    .h(px(30. + 4. * 2.))
                     .w_full()
-                    .p(px(4.))
-                    .bg(rgb(bg))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .bg(rgb(t.bg_sunken))
                     .child(TextElement { input: cx.entity() }),
             )
     }
@@ -715,51 +726,6 @@ enum WindowControl {
     Close,
 }
 
-fn window_icon(control: WindowControl, maximized: bool) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let p = |x, y| bounds.origin + point(px(x), px(y));
-            let mut path = gpui::PathBuilder::stroke(px(2.));
-            match control {
-                WindowControl::Minimize => {
-                    path.move_to(p(3., 11.));
-                    path.line_to(p(13., 11.));
-                }
-                WindowControl::Maximize if maximized => {
-                    path.move_to(p(5., 4.));
-                    path.line_to(p(5., 2.));
-                    path.line_to(p(14., 2.));
-                    path.line_to(p(14., 11.));
-                    path.line_to(p(12., 11.));
-                    path.move_to(p(2., 5.));
-                    path.line_to(p(11., 5.));
-                    path.line_to(p(11., 14.));
-                    path.line_to(p(2., 14.));
-                    path.close();
-                }
-                WindowControl::Maximize => {
-                    path.move_to(p(3., 3.));
-                    path.line_to(p(13., 3.));
-                    path.line_to(p(13., 13.));
-                    path.line_to(p(3., 13.));
-                    path.close();
-                }
-                WindowControl::Close => {
-                    path.move_to(p(3., 3.));
-                    path.line_to(p(13., 13.));
-                    path.move_to(p(13., 3.));
-                    path.line_to(p(3., 13.));
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, window.text_style().color);
-            }
-        },
-    )
-    .size(px(16.))
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AddAccountStep {
     #[default]
@@ -779,12 +745,395 @@ impl AddAccountStep {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Primary,
+    Outline,
+    Danger,
+    DangerOutline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Icon {
+    Plus,
+    Refresh,
+    Play,
+    Trash,
+    Check,
+    ArrowRight,
+    Close,
+    Minimize,
+    Maximize,
+    Restore,
+}
+
+#[derive(Clone, Copy)]
+struct AppHue {
+    fill: u32,
+    ink_light: u32,
+    ink_dark: u32,
+}
+
+const LOGO_MARK: u32 = 0x4e7bfb;
+const ON_HUE: u32 = 0x000000;
+
+const APP_HUES: [AppHue; 6] = [
+    AppHue {
+        fill: 0x2f7bf5,
+        ink_light: 0x1a5bc4,
+        ink_dark: 0x7fb0ff,
+    },
+    AppHue {
+        fill: 0xe8573f,
+        ink_light: 0xb83a24,
+        ink_dark: 0xff8a70,
+    },
+    AppHue {
+        fill: 0x8b5cf6,
+        ink_light: 0x6a3fd6,
+        ink_dark: 0xb69cff,
+    },
+    AppHue {
+        fill: 0xf2a516,
+        ink_light: 0x8a5800,
+        ink_dark: 0xffc14d,
+    },
+    AppHue {
+        fill: 0xe8204f,
+        ink_light: 0xb70228,
+        ink_dark: 0xf23a62,
+    },
+    AppHue {
+        fill: 0x7bb51c,
+        ink_light: 0x457008,
+        ink_dark: 0xa5d95a,
+    },
+];
+
+impl AppHue {
+    fn ink(self, dark: bool) -> u32 {
+        if dark { self.ink_dark } else { self.ink_light }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Theme {
+    dark: bool,
+    bg: u32,
+    bg_raised: u32,
+    bg_sunken: u32,
+    ink: u32,
+    ink_strong: u32,
+    accent: u32,
+    accent_ink: u32,
+    invert_bg: u32,
+    invert_fg: u32,
+    danger: u32,
+    on_danger: u32,
+}
+
+impl Theme {
+    fn from_appearance(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark,
+                bg: 0x121316,
+                bg_raised: 0x101014,
+                bg_sunken: 0x060607,
+                ink: 0xf2f1ee,
+                ink_strong: 0xffffff,
+                accent: 0x2d81ff,
+                accent_ink: 0x74aaff,
+                invert_bg: 0xffffff,
+                invert_fg: 0x0b0b0c,
+                danger: 0xff6259,
+                on_danger: 0x101014,
+            }
+        } else {
+            Self {
+                dark,
+                bg: 0xf2f1ee,
+                bg_raised: 0xfaf9f7,
+                bg_sunken: 0xe9e8e4,
+                ink: 0x101014,
+                ink_strong: 0x000000,
+                accent: 0x2d81ff,
+                accent_ink: 0x1659c4,
+                invert_bg: 0x101014,
+                invert_fg: 0xf2f1ee,
+                danger: 0xb3261e,
+                on_danger: 0xffffff,
+            }
+        }
+    }
+
+    fn from_window(window: &Window) -> Self {
+        Self::from_appearance(matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ))
+    }
+
+    fn muted(self) -> gpui::Rgba {
+        rgb(self.ink).opacity(if self.dark { 0.60 } else { 0.62 })
+    }
+
+    fn faint(self) -> gpui::Rgba {
+        rgb(self.ink).opacity(if self.dark { 0.38 } else { 0.42 })
+    }
+
+    fn line(self) -> gpui::Rgba {
+        rgb(self.ink).opacity(if self.dark { 0.15 } else { 0.16 })
+    }
+
+    fn line_strong(self) -> gpui::Rgba {
+        rgb(self.ink).opacity(0.40)
+    }
+}
+
+static FONTS_LOADED: AtomicBool = AtomicBool::new(false);
+
+fn register_fonts(cx: &App) {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(&include_bytes!("../assets/fonts/Archivo-Medium.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/Archivo-SemiBold.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/Archivo-Bold.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/Inter-Regular.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/Inter-Medium.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/Inter-SemiBold.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/InstrumentSerif-Italic.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/GeistMono-Medium.ttf")[..]),
+        Cow::Borrowed(&include_bytes!("../assets/fonts/GeistMono-SemiBold.ttf")[..]),
+    ];
+    match cx.text_system().add_fonts(fonts) {
+        Ok(()) => FONTS_LOADED.store(true, Ordering::Relaxed),
+        Err(error) => log::error!("ui.fonts.unavailable error={error}; using system fallbacks"),
+    }
+}
+
+fn font_display() -> &'static str {
+    if FONTS_LOADED.load(Ordering::Relaxed) {
+        "Archivo"
+    } else {
+        "Segoe UI"
+    }
+}
+
+fn font_body() -> &'static str {
+    if FONTS_LOADED.load(Ordering::Relaxed) {
+        "Inter"
+    } else {
+        "Segoe UI"
+    }
+}
+
+fn font_editorial() -> &'static str {
+    if FONTS_LOADED.load(Ordering::Relaxed) {
+        "Instrument Serif"
+    } else {
+        "Georgia"
+    }
+}
+
+fn font_mono() -> &'static str {
+    if FONTS_LOADED.load(Ordering::Relaxed) {
+        "Geist Mono"
+    } else {
+        "Consolas"
+    }
+}
+
+fn focus_ring(color: u32) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgb(color).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }]
+}
+
+fn hud_label(text: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
+    div()
+        .font_family(font_mono())
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_size(px(11.))
+        .text_color(color)
+        .child(text.into())
+}
+
+fn icon(kind: Icon, size: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = bounds.size.width.as_f32() / 16.;
+            let p = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let mut path = gpui::PathBuilder::stroke(px(2. * unit)).with_style(PathStyle::Stroke(
+                StrokeOptions {
+                    line_width: 2. * unit,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 10.,
+                },
+            ));
+            match kind {
+                Icon::Plus => {
+                    path.move_to(p(8., 3.));
+                    path.line_to(p(8., 13.));
+                    path.move_to(p(3., 8.));
+                    path.line_to(p(13., 8.));
+                }
+                Icon::Refresh => {
+                    let (center_x, center_y, radius) = (8.0f32, 8.0f32, 4.8f32);
+                    let start = -0.15 * std::f32::consts::PI;
+                    let end = 1.35 * std::f32::consts::PI;
+                    let steps = 24;
+                    for step in 0..=steps {
+                        let angle = start + (end - start) * step as f32 / steps as f32;
+                        let x = center_x + radius * angle.cos();
+                        let y = center_y + radius * angle.sin();
+                        if step == 0 {
+                            path.move_to(p(x, y));
+                        } else {
+                            path.line_to(p(x, y));
+                        }
+                    }
+                    let dir_x = -end.sin();
+                    let dir_y = end.cos();
+                    let end_x = center_x + radius * end.cos();
+                    let end_y = center_y + radius * end.sin();
+                    let back_x = -dir_x * 2.4;
+                    let back_y = -dir_y * 2.4;
+                    let perp_x = -dir_y * 1.4;
+                    let perp_y = dir_x * 1.4;
+                    path.move_to(p(end_x + back_x + perp_x, end_y + back_y + perp_y));
+                    path.line_to(p(end_x, end_y));
+                    path.line_to(p(end_x + back_x - perp_x, end_y + back_y - perp_y));
+                }
+                Icon::Play => {
+                    path.move_to(p(5., 3.5));
+                    path.line_to(p(12.5, 8.));
+                    path.line_to(p(5., 12.5));
+                    path.close();
+                }
+                Icon::Trash => {
+                    path.move_to(p(2.5, 4.5));
+                    path.line_to(p(13.5, 4.5));
+                    path.move_to(p(6., 4.5));
+                    path.line_to(p(6., 3.));
+                    path.line_to(p(10., 3.));
+                    path.line_to(p(10., 4.5));
+                    path.move_to(p(4., 4.5));
+                    path.line_to(p(4.8, 13.));
+                    path.line_to(p(11.2, 13.));
+                    path.line_to(p(12., 4.5));
+                    path.move_to(p(6.8, 7.));
+                    path.line_to(p(6.8, 10.5));
+                    path.move_to(p(9.2, 7.));
+                    path.line_to(p(9.2, 10.5));
+                }
+                Icon::Check => {
+                    path.move_to(p(3.5, 8.5));
+                    path.line_to(p(6.5, 11.5));
+                    path.line_to(p(12.5, 4.5));
+                }
+                Icon::ArrowRight => {
+                    path.move_to(p(3., 8.));
+                    path.line_to(p(13., 8.));
+                    path.move_to(p(9., 4.));
+                    path.line_to(p(13., 8.));
+                    path.line_to(p(9., 12.));
+                }
+                Icon::Close => {
+                    path.move_to(p(3., 3.));
+                    path.line_to(p(13., 13.));
+                    path.move_to(p(13., 3.));
+                    path.line_to(p(3., 13.));
+                }
+                Icon::Minimize => {
+                    path.move_to(p(3., 11.));
+                    path.line_to(p(13., 11.));
+                }
+                Icon::Maximize => {
+                    path.move_to(p(3., 3.));
+                    path.line_to(p(13., 3.));
+                    path.line_to(p(13., 13.));
+                    path.line_to(p(3., 13.));
+                    path.close();
+                }
+                Icon::Restore => {
+                    path.move_to(p(5., 4.));
+                    path.line_to(p(5., 2.));
+                    path.line_to(p(14., 2.));
+                    path.line_to(p(14., 11.));
+                    path.line_to(p(12., 11.));
+                    path.move_to(p(2., 5.));
+                    path.line_to(p(11., 5.));
+                    path.line_to(p(11., 14.));
+                    path.line_to(p(2., 14.));
+                    path.close();
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, window.text_style().color);
+            }
+        },
+    )
+    .size(px(size))
+    .flex_shrink_0()
+}
+
+fn corner_tick(left: bool, color: gpui::Rgba) -> gpui::Div {
+    let horizontal = div().absolute().top_0().h(px(1.)).w(px(11.)).bg(color);
+    let vertical = div().absolute().top_0().h(px(11.)).w(px(1.)).bg(color);
+    if left {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(horizontal.left_0())
+            .child(vertical.left_0())
+    } else {
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .child(horizontal.right_0())
+            .child(vertical.right_0())
+    }
+}
+
+fn confirm_meta(operation: &Operation) -> (&'static str, &'static str, Icon, bool) {
+    match operation {
+        Operation::Save {
+            overwrite: true, ..
+        } => (
+            "Overwrite saved account",
+            "OVERWRITE ACCOUNT",
+            Icon::Check,
+            true,
+        ),
+        Operation::Save { .. } => ("Save account", "SAVE ACCOUNT", Icon::Check, false),
+        Operation::Prepare => (
+            "Prepare for new account",
+            "PREPARE NEW ACCOUNT",
+            Icon::ArrowRight,
+            true,
+        ),
+        Operation::Delete(_) => ("Delete saved profile", "DELETE PROFILE", Icon::Trash, true),
+        Operation::Launch { .. } => ("Confirm action", "CONFIRM", Icon::Check, false),
+    }
+}
+
 pub struct Switcher {
     focus: FocusHandle,
+    dialog_cancel_focus: FocusHandle,
+    dialog_primary_focus: FocusHandle,
     store: Option<Store>,
     profiles: Vec<String>,
     avatars: HashMap<String, Arc<Path>>,
     input: Entity<TextInput>,
+    input_error: Option<String>,
     add_step: AddAccountStep,
     pending: Option<(Operation, String)>,
     busy: bool,
@@ -795,6 +1144,8 @@ pub struct Switcher {
 impl Switcher {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        let dialog_cancel_focus = cx.focus_handle();
+        let dialog_primary_focus = cx.focus_handle();
         window.focus(&focus, cx);
         let input = cx.new(|cx| TextInput {
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -813,16 +1164,25 @@ impl Switcher {
         };
         let mut view = Self {
             focus,
+            dialog_cancel_focus,
+            dialog_primary_focus,
             store,
             profiles: vec![],
             avatars: HashMap::new(),
             input,
+            input_error: None,
             add_step: AddAccountStep::Closed,
             pending: None,
             busy: false,
             status,
             error,
         };
+        cx.observe(&view.input, |view, _, cx| {
+            if view.input_error.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         view.run(None, cx);
         let entity = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -867,15 +1227,16 @@ impl Switcher {
         &self,
         control: WindowControl,
         window: &Window,
-        dark: bool,
+        t: Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let maximized = window.is_maximized();
-        let (id, label, area) = match control {
+        let (id, label, area, icon_kind) = match control {
             WindowControl::Minimize => (
                 "window-minimize",
                 "Minimize window",
                 gpui::WindowControlArea::Min,
+                Icon::Minimize,
             ),
             WindowControl::Maximize => (
                 "window-maximize",
@@ -885,19 +1246,23 @@ impl Switcher {
                     "Maximize window"
                 },
                 gpui::WindowControlArea::Max,
+                if maximized {
+                    Icon::Restore
+                } else {
+                    Icon::Maximize
+                },
             ),
             WindowControl::Close => (
                 "window-close",
                 "Close window",
                 gpui::WindowControlArea::Close,
+                Icon::Close,
             ),
         };
-        let ink = if dark { 0xf2f1ee } else { 0x101014 };
-        let bg = if dark { 0x121316 } else { 0xf2f1ee };
-        let hover_bg = if matches!(control, WindowControl::Close) {
-            if dark { 0xff6259 } else { 0xb3261e }
+        let (hover_bg, hover_fg) = if matches!(control, WindowControl::Close) {
+            (t.danger, t.on_danger)
         } else {
-            ink
+            (t.invert_bg, t.invert_fg)
         };
         div()
             .id(id)
@@ -912,11 +1277,14 @@ impl Switcher {
             .items_center()
             .justify_center()
             .border_l_1()
-            .border_color(rgb(ink).opacity(0.16))
-            .text_color(rgb(ink))
+            .border_color(t.line())
+            .text_color(rgb(t.ink))
             .cursor_pointer()
-            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(bg)))
-            .focus(|s| s.border_color(rgb(0x2d81ff)).border_2())
+            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
+            .focus(move |s| {
+                s.border_color(rgb(t.accent_ink))
+                    .shadow(focus_ring(t.accent_ink))
+            })
             // Handle clicks here; leave native hit testing available for snap layouts.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -931,7 +1299,7 @@ impl Switcher {
                     }
                 }),
             )
-            .child(window_icon(control, maximized))
+            .child(icon(icon_kind, 16.))
     }
 
     fn run(&mut self, operation: Option<Operation>, cx: &mut Context<Self>) {
@@ -1053,50 +1421,101 @@ impl Switcher {
                     input.replace_text_in_range(Some(0..length), "", window, cx);
                 });
                 self.add_step = AddAccountStep::Choose;
+                self.input_error = None;
                 self.error = false;
                 self.status = "Choose how to add a Riot account.".into();
-                window.focus(&self.focus, cx);
+                window.focus(&self.dialog_primary_focus, cx);
             }
             UiAction::SaveCurrent if self.add_step == AddAccountStep::Choose => {
                 self.add_step = AddAccountStep::Name;
+                self.input_error = None;
                 self.error = false;
                 self.status = "Name your current Riot login, then choose Save account.".into();
                 window.focus(&self.input.focus_handle(cx), cx);
             }
             UiAction::SignedIn if self.add_step == AddAccountStep::SignIn => {
                 self.add_step = AddAccountStep::Name;
-                self.status = "Name the account you just signed into, then choose Save account.".into();
+                self.input_error = None;
+                self.error = false;
+                self.status =
+                    "Name the account you just signed into, then choose Save account.".into();
                 window.focus(&self.input.focus_handle(cx), cx);
             }
             UiAction::Cancel => {
                 if self.pending.take().is_none() {
                     self.add_step = AddAccountStep::Closed;
+                    self.input_error = None;
                 }
-                if self.add_step == AddAccountStep::Name {
-                    window.focus(&self.input.focus_handle(cx), cx);
-                } else {
-                    window.focus(&self.focus, cx);
+                match self.add_step {
+                    AddAccountStep::Name => window.focus(&self.input.focus_handle(cx), cx),
+                    AddAccountStep::Choose | AddAccountStep::SignIn => {
+                        window.focus(&self.dialog_primary_focus, cx)
+                    }
+                    AddAccountStep::Closed => window.focus(&self.focus, cx),
                 }
             }
             UiAction::Save if self.add_step == AddAccountStep::Name => {
                 let name = match validate_name(&self.input.read(cx).content) {
                     Ok(name) => name,
-                    Err(error) => { log::warn!("account.name.rejected error={error}"); self.error = true; self.status = error.to_string(); window.focus(&self.input.focus_handle(cx), cx); cx.notify(); return; }
+                    Err(error) => {
+                        log::warn!("account.name.rejected error={error}");
+                        self.error = true;
+                        self.status = error.to_string();
+                        self.input_error = Some(error.to_string());
+                        window.focus(&self.input.focus_handle(cx), cx);
+                        cx.notify();
+                        return;
+                    }
                 };
-                let overwrite = self.profiles.iter().any(|n| n.to_uppercase() == name.to_uppercase());
-                let operation = Operation::Save { name: name.clone(), overwrite };
-                window.focus(&self.focus, cx);
-                if overwrite { self.pending = Some((operation, format!("Overwrite saved account {name} with the current Riot login? Its saved session will be replaced."))); }
-                else { self.run(Some(operation), cx); }
+                self.input_error = None;
+                let overwrite = self
+                    .profiles
+                    .iter()
+                    .any(|n| n.to_uppercase() == name.to_uppercase());
+                let operation = Operation::Save {
+                    name: name.clone(),
+                    overwrite,
+                };
+                if overwrite {
+                    self.pending = Some((
+                        operation,
+                        format!(
+                            "Overwrite saved account {name} with the current Riot login? Its saved session will be replaced."
+                        ),
+                    ));
+                    window.focus(&self.dialog_cancel_focus, cx);
+                } else {
+                    window.focus(&self.focus, cx);
+                    self.run(Some(operation), cx);
+                }
             }
-            UiAction::Prepare if self.add_step == AddAccountStep::Choose => self.pending = Some((Operation::Prepare, "Close Riot processes and clear the active local login to sign into another account? Saved accounts stay intact. If you have not saved the current login yet, cancel and choose Save current login first.".into())),
-            UiAction::Delete(name) if self.add_step == AddAccountStep::Closed => self.pending = Some((Operation::Delete(name.clone()), format!("Close Riot processes and delete saved profile {name}? This removes its local session backup. The active Riot session stays intact."))),
+            UiAction::Prepare if self.add_step == AddAccountStep::Choose => {
+                self.pending = Some((Operation::Prepare, "Close Riot processes and clear the active local login to sign into another account? Saved accounts stay intact. If you have not saved the current login yet, cancel and choose Save current login first.".into()));
+                window.focus(&self.dialog_cancel_focus, cx);
+            }
+            UiAction::Delete(name) if self.add_step == AddAccountStep::Closed => {
+                self.pending = Some((
+                    Operation::Delete(name.clone()),
+                    format!(
+                        "Close Riot processes and delete saved profile {name}? This removes its local session backup. The active Riot session stays intact."
+                    ),
+                ));
+                window.focus(&self.dialog_cancel_focus, cx);
+            }
             UiAction::Confirm => {
-                if let Some((operation, _)) = self.pending.take() { window.focus(&self.focus, cx); self.run(Some(operation), cx); }
+                if let Some((operation, _)) = self.pending.take() {
+                    window.focus(&self.focus, cx);
+                    self.run(Some(operation), cx);
+                }
             }
-            UiAction::Launch(name, product) if self.add_step == AddAccountStep::Closed => self.run(Some(Operation::Launch { name, product }), cx),
+            UiAction::Launch(name, product) if self.add_step == AddAccountStep::Closed => {
+                self.run(Some(Operation::Launch { name, product }), cx)
+            }
             UiAction::Refresh if self.add_step == AddAccountStep::Closed => self.run(None, cx),
-            _ => { log::debug!("ui.action.ignored reason=inapplicable_step"); return; },
+            _ => {
+                log::debug!("ui.action.ignored reason=inapplicable_step");
+                return;
+            }
         }
         log::debug!(
             "ui.action.complete add_step={:?} confirmation={}",
@@ -1106,24 +1525,61 @@ impl Switcher {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn button(
         &self,
         id: impl Into<ElementId>,
         label: &'static str,
+        icon_kind: Option<Icon>,
+        kind: ButtonKind,
         action: UiAction,
         enabled: bool,
-        dark: bool,
+        focus_handle: Option<&FocusHandle>,
+        t: Theme,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let ink = if dark { 0xf2f1ee } else { 0x101014 };
-        let bg = if dark { 0x121316 } else { 0xf2f1ee };
+        let (fill, fg, border, hover_fill, hover_fg, hover_border) = match kind {
+            ButtonKind::Primary => (
+                rgb(t.invert_bg),
+                rgb(t.invert_fg),
+                rgb(t.invert_bg),
+                rgb(t.invert_bg),
+                rgb(t.invert_fg),
+                rgb(t.invert_bg),
+            ),
+            ButtonKind::Outline => (
+                rgb(t.bg),
+                rgb(t.ink),
+                t.line_strong(),
+                rgb(t.invert_bg),
+                rgb(t.invert_fg),
+                rgb(t.invert_bg),
+            ),
+            ButtonKind::Danger => (
+                rgb(t.danger),
+                rgb(t.on_danger),
+                rgb(t.danger),
+                rgb(t.danger),
+                rgb(t.on_danger),
+                rgb(t.danger),
+            ),
+            ButtonKind::DangerOutline => (
+                rgb(t.bg),
+                rgb(t.danger),
+                rgb(t.danger),
+                rgb(t.danger),
+                rgb(t.on_danger),
+                rgb(t.danger),
+            ),
+        };
+        let opacity_hover = matches!(kind, ButtonKind::Primary | ButtonKind::Danger);
         let key_action = action.clone();
         let accessible_label = match &action {
             UiAction::Launch(name, product) => format!("Launch {} as {name}", product.label()),
             UiAction::Delete(name) => format!("Delete profile {name}"),
             _ => label.to_owned(),
         };
-        div()
+        let button = div()
             .id(id)
             .role(gpui::Role::Button)
             .aria_label(accessible_label)
@@ -1134,205 +1590,812 @@ impl Switcher {
             .flex()
             .items_center()
             .justify_center()
+            .gap_2()
             .h(px(48.))
-            .px_4()
+            .px(px(24.))
             .border_1()
-            .border_color(rgb(ink).opacity(0.4))
-            .font_family("Consolas")
+            .border_color(border)
+            .bg(fill)
+            .text_color(fg)
+            .font_family(font_mono())
+            .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_size(px(11.))
-            .font_weight(gpui::FontWeight::BOLD)
-            .opacity(if enabled { 1. } else { 0.4 })
-            .child(label)
-            .when(enabled, |button| {
-                button
-                    .focusable()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(ink)).text_color(rgb(bg)))
-                    .focus(|s| s.border_color(rgb(0x2d81ff)).border_2())
-                    .on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            view.act(action.clone(), window, cx)
-                        }),
-                    )
-                    .on_key_down(cx.listener(
-                        move |view, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                view.act(key_action.clone(), window, cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
-            })
+            .whitespace_nowrap()
+            .opacity(if enabled { 1. } else { 0.42 });
+        let button = if let Some(icon_kind) = icon_kind {
+            button.child(icon(icon_kind, 16.))
+        } else {
+            button
+        };
+        button.child(label).when(enabled, |button| {
+            let button = if let Some(handle) = focus_handle {
+                button.track_focus(handle)
+            } else {
+                button.focusable()
+            };
+            button
+                .cursor_pointer()
+                .hover(move |s| {
+                    let s = s
+                        .bg(hover_fill)
+                        .text_color(hover_fg)
+                        .border_color(hover_border);
+                    if opacity_hover { s.opacity(0.85) } else { s }
+                })
+                .focus(move |s| {
+                    s.border_color(rgb(t.accent_ink))
+                        .shadow(focus_ring(t.accent_ink))
+                })
+                .on_click(
+                    cx.listener(move |view, _, window, cx| view.act(action.clone(), window, cx)),
+                )
+                .on_key_down(
+                    cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            view.act(key_action.clone(), window, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+        })
     }
-}
 
-impl Render for Switcher {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        let bg = if dark { 0x121316 } else { 0xf2f1ee };
-        let ink = if dark { 0xf2f1ee } else { 0x101014 };
-        let danger = if dark { 0xff6259 } else { 0xb3261e };
-        let available = !self.busy
-            && self.pending.is_none()
-            && self.add_step == AddAccountStep::Closed
-            && self.store.is_some();
+    fn titlebar(&self, window: &Window, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
+        let count = self.profiles.len();
+        let count_label = if count == 0 {
+            "NO ACCOUNTS SAVED".to_string()
+        } else {
+            format!("{count:02} SAVED")
+        };
+        div()
+            .id("titlebar")
+            .role(gpui::Role::Toolbar)
+            .aria_label("Window controls")
+            .h(px(48.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(t.line())
+            .bg(rgb(t.bg))
+            .child(
+                div()
+                    .id("window-drag")
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .h_full()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .border_1()
+                            .border_color(t.line_strong())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(2.))
+                                    .bottom(px(2.))
+                                    .size(px(8.))
+                                    .bg(rgb(LOGO_MARK)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(font_display())
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_size(px(16.))
+                            .child("qSwitch"),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(t.line()))
+                    .child(hud_label("RIOT ACCOUNT PROFILES", t.muted()))
+                    .child(div().flex_1())
+                    .child(hud_label(count_label, t.faint())),
+            )
+            .child(self.window_button(WindowControl::Minimize, window, t, cx))
+            .child(self.window_button(WindowControl::Maximize, window, t, cx))
+            .child(self.window_button(WindowControl::Close, window, t, cx))
+            .into_any_element()
+    }
+
+    fn profile_row(
+        &self,
+        index: usize,
+        name: &str,
+        available: bool,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let hue = APP_HUES[index % APP_HUES.len()];
+        let hue_ink = hue.ink(t.dark);
+        let group: SharedString = format!("profile-{index}").into();
+        let placeholder = move || {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(font_mono())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(12.))
+                .bg(rgb(hue.fill))
+                .text_color(rgb(ON_HUE))
+                .child(format!("{:02}", index + 1))
+                .into_any_element()
+        };
+        let avatar = match self.avatars.get(name) {
+            Some(path) => gpui::img(path.clone())
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover)
+                .with_fallback(placeholder)
+                .into_any_element(),
+            None => placeholder(),
+        };
+        div()
+            .id(("profile", index))
+            .role(gpui::Role::ListItem)
+            .aria_label(name.to_owned())
+            .group(group.clone())
+            .relative()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .px(px(40.))
+            .py(px(18.))
+            .border_b_1()
+            .border_color(t.line())
+            .hover(move |s| s.bg(rgb(t.bg_sunken)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(rgb(hue.fill))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex_shrink_0()
+                    .bg(rgb(hue.fill))
+                    .text_color(rgb(ON_HUE))
+                    .font_family(font_mono())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(11.))
+                    .child(format!("{:02}", index + 1)),
+            )
+            .child(
+                div()
+                    .size(px(52.))
+                    .flex_shrink_0()
+                    .border_1()
+                    .border_color(t.line())
+                    .overflow_hidden()
+                    .child(avatar),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family(font_display())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(26.))
+                            .line_height(px(30.))
+                            .text_color(rgb(t.ink))
+                            .truncate()
+                            .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
+                            .child(name.to_owned()),
+                    )
+                    .child(hud_label("SAVED RIOT SESSION · LOCAL ONLY", t.faint())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(self.button(
+                        ("league", index),
+                        "LAUNCH LEAGUE",
+                        Some(Icon::Play),
+                        ButtonKind::Primary,
+                        UiAction::Launch(name.to_owned(), Product::League),
+                        available,
+                        None,
+                        t,
+                        cx,
+                    ))
+                    .child(self.button(
+                        ("valorant", index),
+                        "LAUNCH VALORANT",
+                        Some(Icon::Play),
+                        ButtonKind::Outline,
+                        UiAction::Launch(name.to_owned(), Product::Valorant),
+                        available,
+                        None,
+                        t,
+                        cx,
+                    ))
+                    .child(self.button(
+                        ("delete", index),
+                        "DELETE",
+                        Some(Icon::Trash),
+                        ButtonKind::DangerOutline,
+                        UiAction::Delete(name.to_owned()),
+                        available,
+                        None,
+                        t,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn profile_list(&self, available: bool, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
         let mut list = div()
             .id("profiles")
             .role(gpui::Role::List)
             .aria_label("Saved profiles")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .border_x_1()
-            .border_color(rgb(ink).opacity(0.16));
+            .overflow_y_scroll();
         if self.profiles.is_empty() {
-            list = list.child(div().p_8().child(div().text_size(px(30.)).child("No accounts yet.")).child(div().mt_4().text_color(rgb(ink).opacity(0.62)).child("Choose Add account to save your current login or sign into another Riot account.")));
-        }
-        for (index, name) in self.profiles.iter().enumerate() {
-            let hue = [0x2f7bf5, 0xe8573f, 0x8b5cf6, 0xf2a516][index % 4];
-            let placeholder = move || {
+            list = list.child(
                 div()
-                    .size_full()
+                    .h_full()
+                    .min_h(px(280.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family("Consolas")
-                    .text_size(px(11.))
-                    .bg(rgb(hue))
-                    .text_color(rgb(0x000000))
-                    .child(format!("{:02}", index + 1))
-                    .into_any_element()
-            };
-            let avatar = match self.avatars.get(name) {
-                Some(path) => gpui::img(path.clone())
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover)
-                    .with_fallback(placeholder)
-                    .into_any_element(),
-                None => placeholder(),
-            };
-            list = list.child(
-                div()
-                    .id(("profile", index))
-                    .role(gpui::Role::ListItem)
-                    .aria_label(name.clone())
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .p_6()
-                    .border_b_1()
-                    .border_color(rgb(ink).opacity(0.16))
+                    .p(px(40.))
                     .child(
                         div()
-                            .size(px(48.))
+                            .w_full()
+                            .max_w(px(520.))
                             .border_1()
-                            .border_color(rgb(ink).opacity(0.16))
-                            .overflow_hidden()
-                            .child(avatar),
+                            .border_color(t.line())
+                            .bg(rgb(t.bg_raised))
+                            .p(px(32.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(hud_label("00 / ACCOUNTS", t.faint()))
+                            .child(
+                                div()
+                                    .font_family(font_display())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(30.))
+                                    .line_height(px(34.))
+                                    .text_color(rgb(t.ink_strong))
+                                    .child("No accounts saved."),
+                            )
+                            .child(
+                                div()
+                                    .font_family(font_body())
+                                    .text_size(px(15.))
+                                    .line_height(px(24.))
+                                    .text_color(t.muted())
+                                    .child("Add your current Riot login, or sign into another account and save it here. Session files stay on this PC."),
+                            )
+                            .child(div().pt_2().child(self.button(
+                                "empty-add",
+                                "ADD ACCOUNT",
+                                Some(Icon::Plus),
+                                ButtonKind::Primary,
+                                UiAction::Add,
+                                available,
+                                None,
+                                t,
+                                cx,
+                            ))),
+                    ),
+            );
+        } else {
+            for (index, name) in self.profiles.iter().enumerate() {
+                list = list.child(self.profile_row(index, name, available, t, cx));
+            }
+        }
+        list.into_any_element()
+    }
+
+    fn status_bar(&self, t: Theme) -> gpui::AnyElement {
+        let (label, color, message_color) = if self.error {
+            ("ERROR", rgb(t.danger), rgb(t.danger))
+        } else if self.busy {
+            ("BUSY", rgb(t.accent_ink), t.muted())
+        } else {
+            ("READY", t.muted(), t.muted())
+        };
+        div()
+            .id("status")
+            .role(gpui::Role::Status)
+            .aria_label(self.status.clone())
+            .flex_shrink_0()
+            .flex()
+            .items_start()
+            .gap_3()
+            .px(px(40.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(t.line())
+            .bg(rgb(t.bg))
+            .child(div().mt(px(5.)).size(px(8.)).flex_shrink_0().bg(color))
+            .child(
+                div()
+                    .font_family(font_mono())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_color(color)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .font_family(font_body())
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(message_color)
+                    .child(self.status.clone()),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dialog_shell(
+        &self,
+        key: &'static str,
+        eyebrow: &'static str,
+        title: &'static str,
+        body: String,
+        field: Option<gpui::AnyElement>,
+        buttons: Vec<gpui::AnyElement>,
+        t: Theme,
+    ) -> gpui::AnyElement {
+        let panel = div()
+            .id(key)
+            .role(gpui::Role::AlertDialog)
+            .aria_label(title)
+            .aria_description(body.clone())
+            .w_full()
+            .max_w(px(480.))
+            .border_1()
+            .border_color(t.line_strong())
+            .bg(rgb(t.bg_raised))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_6()
+                    .border_b_1()
+                    .border_color(t.line())
+                    .child(hud_label(eyebrow, t.muted()))
+                    .child(hud_label("qSWITCH · LOCAL", t.faint())),
+            )
+            .child(
+                div()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .font_family(font_display())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(26.))
+                            .line_height(px(30.))
+                            .text_color(rgb(t.ink_strong))
+                            .child(title),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(130.))
-                            .text_size(px(28.))
-                            .child(name.clone()),
+                            .font_family(font_body())
+                            .text_size(px(15.))
+                            .line_height(px(24.))
+                            .text_color(t.muted())
+                            .child(body),
                     )
-                    .child(self.button(
-                        ("league", index),
-                        "LAUNCH LEAGUE",
-                        UiAction::Launch(name.clone(), Product::League),
-                        available,
-                        dark,
+                    .when_some(field, |panel, field| panel.child(field)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap_3()
+                    .px_6()
+                    .py_4()
+                    .border_t_1()
+                    .border_color(t.line())
+                    .children(buttons),
+            );
+        panel
+            .with_animation(
+                key,
+                Animation::new(Duration::from_millis(160)).with_easing(gpui::ease_in_out),
+                |panel, delta| panel.opacity(delta),
+            )
+            .into_any_element()
+    }
+
+    fn dialog_panel(&self, t: Theme, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        if let Some((operation, message)) = &self.pending {
+            let (title, confirm_label, confirm_icon, destructive) = confirm_meta(operation);
+            let confirm_kind = if destructive {
+                ButtonKind::Danger
+            } else {
+                ButtonKind::Primary
+            };
+            let buttons = vec![
+                self.button(
+                    "cancel-confirm",
+                    "CANCEL",
+                    None,
+                    ButtonKind::Outline,
+                    UiAction::Cancel,
+                    true,
+                    Some(&self.dialog_cancel_focus),
+                    t,
+                    cx,
+                )
+                .into_any_element(),
+                self.button(
+                    "confirm",
+                    confirm_label,
+                    Some(confirm_icon),
+                    confirm_kind,
+                    UiAction::Confirm,
+                    true,
+                    Some(&self.dialog_primary_focus),
+                    t,
+                    cx,
+                )
+                .into_any_element(),
+            ];
+            return Some(self.dialog_shell(
+                "dialog-confirm",
+                "02 / CONFIRM",
+                title,
+                message.clone(),
+                None,
+                buttons,
+                t,
+            ));
+        }
+        let busy = self.busy;
+        match self.add_step {
+            AddAccountStep::Closed => None,
+            AddAccountStep::Choose => {
+                let buttons = vec![
+                    self.button(
+                        "cancel-add",
+                        "CANCEL",
+                        None,
+                        ButtonKind::Outline,
+                        UiAction::Cancel,
+                        !busy,
+                        Some(&self.dialog_cancel_focus),
+                        t,
                         cx,
-                    ))
-                    .child(self.button(
-                        ("valorant", index),
-                        "LAUNCH VALORANT",
-                        UiAction::Launch(name.clone(), Product::Valorant),
-                        available,
-                        dark,
+                    )
+                    .into_any_element(),
+                    self.button(
+                        "another-account",
+                        "LOG INTO ANOTHER ACCOUNT",
+                        Some(Icon::ArrowRight),
+                        ButtonKind::DangerOutline,
+                        UiAction::Prepare,
+                        !busy,
+                        None,
+                        t,
                         cx,
-                    ))
-                    .child(div().text_color(rgb(danger)).child(self.button(
-                        ("delete", index),
-                        "DELETE",
-                        UiAction::Delete(name.clone()),
-                        available,
-                        dark,
+                    )
+                    .into_any_element(),
+                    self.button(
+                        "save-current",
+                        "SAVE CURRENT LOGIN",
+                        Some(Icon::Check),
+                        ButtonKind::Primary,
+                        UiAction::SaveCurrent,
+                        !busy,
+                        Some(&self.dialog_primary_focus),
+                        t,
                         cx,
-                    ))),
+                    )
+                    .into_any_element(),
+                ];
+                Some(self.dialog_shell(
+                    "dialog-choose",
+                    "02 / ADD ACCOUNT",
+                    "Add account",
+                    "Already signed into the account you want? Save the current login. Otherwise, sign into another account through Riot Client.".into(),
+                    None,
+                    buttons,
+                    t,
+                ))
+            }
+            AddAccountStep::SignIn => {
+                let buttons = vec![
+                    self.button(
+                        "cancel-add",
+                        "CANCEL",
+                        None,
+                        ButtonKind::Outline,
+                        UiAction::Cancel,
+                        !busy,
+                        Some(&self.dialog_cancel_focus),
+                        t,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.button(
+                        "signed-in",
+                        "I'VE SIGNED IN",
+                        Some(Icon::Check),
+                        ButtonKind::Primary,
+                        UiAction::SignedIn,
+                        !busy,
+                        Some(&self.dialog_primary_focus),
+                        t,
+                        cx,
+                    )
+                    .into_any_element(),
+                ];
+                Some(self.dialog_shell(
+                    "dialog-signin",
+                    "02 / ADD ACCOUNT · SIGN IN",
+                    "Sign into Riot Client",
+                    "In the Riot Client window, log into your next account with Stay signed in checked. Then return here. Your saved accounts stay intact; do not click Sign Out.".into(),
+                    None,
+                    buttons,
+                    t,
+                ))
+            }
+            AddAccountStep::Name => {
+                let field = if busy {
+                    hud_label("SAVING ACCOUNT…", rgb(t.accent_ink)).into_any_element()
+                } else {
+                    let mut field = div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(hud_label("ACCOUNT NAME", t.faint()));
+                    field = field.child(self.input.clone());
+                    if let Some(error) = &self.input_error {
+                        field = field.child(
+                            div()
+                                .font_family(font_body())
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(t.danger))
+                                .child(error.clone()),
+                        );
+                    }
+                    field.into_any_element()
+                };
+                let buttons = vec![
+                    self.button(
+                        "cancel-add",
+                        "CANCEL",
+                        None,
+                        ButtonKind::Outline,
+                        UiAction::Cancel,
+                        !busy,
+                        Some(&self.dialog_cancel_focus),
+                        t,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.button(
+                        "save",
+                        "SAVE ACCOUNT",
+                        Some(Icon::Check),
+                        ButtonKind::Primary,
+                        UiAction::Save,
+                        !busy,
+                        Some(&self.dialog_primary_focus),
+                        t,
+                        cx,
+                    )
+                    .into_any_element(),
+                ];
+                Some(self.dialog_shell(
+                    "dialog-name",
+                    "02 / ADD ACCOUNT · NAME",
+                    "Save account",
+                    "Give this Riot login a name. Stay signed in must be checked; saving closes Riot Client and captures the current login.".into(),
+                    Some(field),
+                    buttons,
+                    t,
+                ))
+            }
+        }
+    }
+}
+
+impl Render for Switcher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::from_window(window);
+        let available = !self.busy
+            && self.pending.is_none()
+            && self.add_step == AddAccountStep::Closed
+            && self.store.is_some();
+        let frame = div()
+            .id("frame")
+            .relative()
+            .w_full()
+            .max_w(px(1280.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_x_1()
+            .border_color(t.line())
+            .bg(rgb(t.bg))
+            .child(corner_tick(true, t.line_strong()))
+            .child(corner_tick(false, t.line_strong()))
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(40.))
+                    .border_b_1()
+                    .border_color(t.line())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(hud_label("01", t.faint()))
+                            .child(hud_label("/", t.faint()))
+                            .child(hud_label("PROFILES", t.muted())),
+                    )
+                    .child(hud_label(
+                        format!("{:02} SAVED · LOCAL ONLY", self.profiles.len()),
+                        t.faint(),
+                    )),
+            )
+            .child(
+                div()
+                    .px(px(40.))
+                    .pt(px(32.))
+                    .pb(px(24.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .text_color(rgb(t.ink_strong))
+                            .child(
+                                div()
+                                    .font_family(font_display())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(38.))
+                                    .line_height(px(42.))
+                                    .child("Profiles. One "),
+                            )
+                            .child(
+                                div()
+                                    .font_family(font_editorial())
+                                    .italic()
+                                    .font_weight(gpui::FontWeight::NORMAL)
+                                    .text_size(px(46.))
+                                    .line_height(px(46.))
+                                    .child("switch"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(font_display())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(38.))
+                                    .line_height(px(42.))
+                                    .child("."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .font_family(font_body())
+                            .text_size(px(16.))
+                            .line_height(px(25.))
+                            .text_color(t.muted())
+                            .child("Launch League or Valorant under a saved Riot account. Sessions stay on this PC."),
+                    )
+                    .child(
+                        div()
+                            .mt(px(20.))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(self.button(
+                                "add",
+                                "ADD ACCOUNT",
+                                Some(Icon::Plus),
+                                ButtonKind::Primary,
+                                UiAction::Add,
+                                available,
+                                None,
+                                t,
+                                cx,
+                            ))
+                            .child(self.button(
+                                "refresh",
+                                "REFRESH",
+                                Some(Icon::Refresh),
+                                ButtonKind::Outline,
+                                UiAction::Refresh,
+                                available,
+                                None,
+                                t,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(self.profile_list(available, t, cx));
+
+        let mut main = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .justify_center()
+            .child(frame);
+        if let Some(dialog) = self.dialog_panel(t, cx) {
+            main = main.child(
+                div()
+                    .id("dialog-scrim")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x000000).opacity(if t.dark { 0.55 } else { 0.32 }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, window, cx| {
+                            if view.pending.is_some() || view.add_step != AddAccountStep::Closed {
+                                view.act(UiAction::Cancel, window, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(dialog),
+                    ),
             );
         }
-        let mut panel = div().id("panel").flex().flex_col().gap_4();
-        if let Some((_, message)) = &self.pending {
-            panel = panel
-                .role(gpui::Role::AlertDialog)
-                .aria_label("Confirm session change")
-                .aria_description(message.clone())
-                .p_6()
-                .border_1()
-                .border_color(rgb(ink).opacity(0.4))
-                .child(div().text_size(px(24.)).child("Confirm session change"))
-                .child(message.clone())
-                .child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(self.button(
-                            "cancel-confirm",
-                            "CANCEL",
-                            UiAction::Cancel,
-                            true,
-                            dark,
-                            cx,
-                        ))
-                        .child(div().text_color(rgb(danger)).child(self.button(
-                            "confirm",
-                            "CONFIRM",
-                            UiAction::Confirm,
-                            true,
-                            dark,
-                            cx,
-                        ))),
-                );
-        } else if self.add_step != AddAccountStep::Closed {
-            panel = panel
-                .role(gpui::Role::Dialog)
-                .p_6()
-                .border_1()
-                .border_color(rgb(ink).opacity(0.4));
-            panel = match self.add_step {
-                AddAccountStep::Choose => panel
-                    .aria_label("Add account")
-                    .child(div().text_size(px(24.)).child("Add account"))
-                    .child("Already signed into the account you want? Save the current login. Otherwise, sign into another account through Riot Client.")
-                    .child(div().flex().flex_wrap().gap_3()
-                        .child(self.button("save-current", "SAVE CURRENT LOGIN", UiAction::SaveCurrent, !self.busy, dark, cx))
-                        .child(self.button("another-account", "LOG INTO ANOTHER ACCOUNT", UiAction::Prepare, !self.busy, dark, cx))
-                        .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, !self.busy, dark, cx))),
-                AddAccountStep::SignIn => panel
-                    .aria_label("Sign into Riot Client")
-                    .child(div().text_size(px(24.)).child("Sign into Riot Client"))
-                    .child("In the Riot Client window, log into your next account with Stay signed in checked. Then return here. Your saved accounts stay intact; do not click Sign Out.")
-                    .child(div().flex().flex_wrap().gap_3()
-                        .child(self.button("signed-in", "I'VE SIGNED IN", UiAction::SignedIn, !self.busy, dark, cx))
-                        .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, !self.busy, dark, cx))),
-                AddAccountStep::Name => panel
-                    .aria_label("Save account")
-                    .child(div().text_size(px(24.)).child("Save account"))
-                    .child("Give this Riot login a name. Stay signed in must be checked; saving closes Riot Client and captures the current login.")
-                    .when(!self.busy, |panel| panel.child(self.input.clone()))
-                    .when(self.busy, |panel| panel.child("Saving account…"))
-                    .child(div().flex().flex_wrap().gap_3()
-                        .child(self.button("cancel-add", "CANCEL", UiAction::Cancel, !self.busy, dark, cx))
-                        .child(self.button("save", "SAVE ACCOUNT", UiAction::Save, !self.busy, dark, cx))),
-                AddAccountStep::Closed => panel,
-            };
-        }
+
         div()
             .id("qswitch")
             .role(gpui::Role::Application)
@@ -1340,104 +2403,21 @@ impl Render for Switcher {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|view, _: &CancelDialog, window, cx| {
+                if view.pending.is_some() || view.add_step != AddAccountStep::Closed {
+                    view.act(UiAction::Cancel, window, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(bg))
-            .text_color(rgb(ink))
-            .font_family("Segoe UI")
-            .child(
-                div()
-                    .id("titlebar")
-                    .role(gpui::Role::Toolbar)
-                    .aria_label("Window controls")
-                    .h(px(48.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(rgb(ink).opacity(0.16))
-                    .child(
-                        div()
-                            .id("window-drag")
-                            .window_control_area(gpui::WindowControlArea::Drag)
-                            .h_full()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .px_6()
-                            .font_family("Consolas")
-                            .text_size(px(11.))
-                            .child("qSwitch / RIOT ACCOUNT PROFILES"),
-                    )
-                    .child(self.window_button(WindowControl::Minimize, window, dark, cx))
-                    .child(self.window_button(WindowControl::Maximize, window, dark, cx))
-                    .child(self.window_button(WindowControl::Close, window, dark, cx)),
-            )
-            .child(
-                div()
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(40.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("Profiles. One switch."),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(ink).opacity(0.62))
-                            .child("Launch League or Valorant with a saved Riot account."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(self.button(
-                                "add",
-                                "ADD ACCOUNT",
-                                UiAction::Add,
-                                available,
-                                dark,
-                                cx,
-                            ))
-                            .child(self.button(
-                                "refresh",
-                                "REFRESH",
-                                UiAction::Refresh,
-                                available,
-                                dark,
-                                cx,
-                            )),
-                    )
-                    .child(panel),
-            )
-            .child(list)
-            .child(
-                div()
-                    .id("status")
-                    .role(gpui::Role::Status)
-                    .aria_label(self.status.clone())
-                    .p_4()
-                    .border_t_1()
-                    .border_color(rgb(ink).opacity(0.16))
-                    .text_size(px(13.))
-                    .text_color(rgb(if self.error { danger } else { ink }))
-                    .child(format!(
-                        "{} / {}",
-                        if self.error {
-                            "ERROR"
-                        } else if self.busy {
-                            "BUSY"
-                        } else {
-                            "STATUS"
-                        },
-                        self.status
-                    )),
-            )
+            .bg(rgb(t.bg))
+            .text_color(rgb(t.ink))
+            .font_family(font_body())
+            .text_size(px(15.))
+            .child(self.titlebar(window, t, cx))
+            .child(main)
+            .child(self.status_bar(t))
             .when(cfg!(debug_assertions), |root| {
                 let location = crate::devlog::path()
                     .map(|path| format!("DEV LOG / {}", path.display()))
@@ -1449,13 +2429,14 @@ impl Render for Switcher {
                         .id("dev-log")
                         .role(gpui::Role::Paragraph)
                         .aria_label(location.clone())
-                        .px_4()
-                        .py_2()
+                        .px(px(40.))
+                        .py(px(8.))
                         .border_t_1()
-                        .border_color(rgb(ink).opacity(0.16))
-                        .font_family("Consolas")
-                        .text_size(px(11.))
-                        .text_color(rgb(ink).opacity(0.62))
+                        .border_color(t.line())
+                        .font_family(font_mono())
+                        .text_size(px(10.))
+                        .text_color(t.faint())
+                        .truncate()
                         .child(location),
                 )
             })
@@ -1463,9 +2444,11 @@ impl Render for Switcher {
 }
 
 pub fn open(cx: &mut App) {
+    register_fonts(cx);
     cx.bind_keys([
         KeyBinding::new("tab", NextControl, None),
         KeyBinding::new("shift-tab", PreviousControl, None),
+        KeyBinding::new("escape", CancelDialog, None),
         KeyBinding::new("backspace", Backspace, Some("TextInput")),
         KeyBinding::new("delete", Delete, Some("TextInput")),
         KeyBinding::new("left", Left, Some("TextInput")),
@@ -1538,5 +2521,27 @@ mod tests {
             assert_eq!(step.after_operation(&save, false), step);
             assert_eq!(step.after_operation(&save, true), AddAccountStep::Closed);
         }
+    }
+
+    #[test]
+    fn confirmation_buttons_name_the_action() {
+        let (title, label, icon, destructive) = confirm_meta(&Operation::Delete("A".into()));
+        assert_eq!(title, "Delete saved profile");
+        assert_eq!(label, "DELETE PROFILE");
+        assert_eq!(icon, Icon::Trash);
+        assert!(destructive);
+
+        let (_, label, icon, destructive) = confirm_meta(&Operation::Prepare);
+        assert_eq!(label, "PREPARE NEW ACCOUNT");
+        assert_eq!(icon, Icon::ArrowRight);
+        assert!(destructive);
+
+        let (title, label, _, destructive) = confirm_meta(&Operation::Save {
+            name: "A".into(),
+            overwrite: true,
+        });
+        assert_eq!(title, "Overwrite saved account");
+        assert_eq!(label, "OVERWRITE ACCOUNT");
+        assert!(destructive);
     }
 }

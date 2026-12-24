@@ -78,7 +78,9 @@ All operations below start by closing the Riot processes in the table and **wait
 | `src/main.rs` | Windows subsystem attribute, GPUI `Application` entry, window creation, single-instance guard if needed |
 | `src/riot.rs` | All Windows side effects: registry lookup of `RiotClientServices.exe`, process kill/wait, recursive folder copy/delete, spawn Riot Client, launch-arg constants |
 | `src/profiles.rs` | Profile store (`list`, `save`, `overwrite`, `delete`, `swap_in`, `backup`), name validation, paths; takes explicit paths/roots so it is testable without touching real Riot data |
-| `src/ui.rs` | GPUI state/view: profile list, launch buttons, add/prepare/delete actions, busy + status/error display |
+| `src/ui.rs` | GPUI state/view: `Theme`, bundled font registration, stroke icons, title strip, profile list, dialogs, add/prepare/delete actions, busy + status/error display |
+| `assets/fonts/` | Bundled static fonts (Archivo, Inter, Instrument Serif Italic, Geist Mono); SIL OFL 1.1, see `LICENSES/FONTS-OFL-1.1.txt` |
+| `LICENSES/` | Third-party license texts (GPUI Apache-2.0, bundled fonts OFL 1.1) |
 | `Cargo.toml` | `gpui` (pin the 0.3.x minor), `winreg` for the registry lookup, `windows-sys` (or `windows`) for process control |
 
 Keep the module split small; don't add a state framework, plugin layer or config file nobody asked for. The app has no settings beyond the profile list.
@@ -89,7 +91,8 @@ Keep the module split small; don't add a state framework, plugin layer or config
 - GPUI APIs move between minor versions. Check the docs/source for the version pinned in `Cargo.toml` (`docs.rs/gpui/<version>`) before writing view code; don't copy snippets from older GPUI apps or Zed source blindly.
 - Hold app state in GPUI entities (`Entity<...>`, `cx.notify()`), and run Riot operations through GPUI's background executor (plus a plain OS thread where blocking Win32 waits are simpler), then post results back to the UI. Never block the render/event loop on `sleep`, process waits or folder copies.
 - Use explicit arguments with `Command`; never build shell command strings. Prefer Win32 APIs / `winreg` over parsing `tasklist`/`reg query` output.
-- Keep UI simple: profile list with League/Valorant launch, buttons for Add current profile / Prepare new account / Delete, one status line for progress and errors. Disable destructive or launch buttons while an operation is running.
+- Keep UI simple: profile list with League/Valorant launch, buttons for Add current profile / Prepare for new account / Delete, one status line for progress and errors. Disable destructive or launch buttons while an operation is running. Dialogs confirm destructive actions with action-specific button labels, support Escape/Cancel/scrim-click dismissal, and show account-name validation errors inline; focus ring styling must not shift layout. Keep `Theme`/`APP_HUES` in `src/ui.rs` as the single source for semantic colors instead of adding inline hexes.
+- Fonts are embedded with `include_bytes!` from `assets/fonts/` and registered through `cx.text_system().add_fonts` in `ui::open`; if registration fails, the font helpers fall back to Segoe UI / Georgia / Consolas. Don't put session data, profile fixtures or Riot assets under `assets/`.
 
 ## Build and check
 
