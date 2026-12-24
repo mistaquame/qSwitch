@@ -1,7 +1,8 @@
 use crate::profiles::{Store, remove_tree};
 use std::{
     ffi::OsString,
-    io,
+    fs,
+    io::{self, Read},
     os::windows::{ffi::OsStringExt, process::CommandExt},
     path::PathBuf,
     process::Command,
@@ -11,6 +12,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
+        Networking::WinHttp::*,
         System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
         UI::Shell::*,
     },
@@ -21,11 +23,13 @@ use winreg::{RegKey, enums::*};
 const REGISTRY_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Riot Game Riot_Client.";
 const FALLBACK_CLIENT: &str = r"C:\Riot Games\Riot Client\RiotClientServices.exe";
+const RIOT_SERVICE: &str = "RiotClientServices";
+const RIOT_ELECTRON: &str = "Riot Client";
 const RIOT_PROCESSES: &[&str] = &[
-    "RiotClientServices",
+    RIOT_SERVICE,
     "RiotClientUx",
     "RiotClientUxRender",
-    "Riot Client",
+    RIOT_ELECTRON,
     "RiotClientElectron",
     "RiotClientCrashHandler",
     "LeagueClient",
@@ -45,6 +49,313 @@ const VALORANT_ARGS: &[&str] = &[
     "--launch-patchline=live",
     "--allow-direct-launch",
 ];
+
+const RIOT_AVATAR_SESSION: &str = "/player-session-lifecycle/v1/session";
+const ICON_HOST: &str = "ddragon.leagueoflegends.com";
+
+struct HttpHandle(*mut std::ffi::c_void);
+impl HttpHandle {
+    fn new(raw: *mut std::ffi::c_void) -> io::Result<Self> {
+        if raw.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(raw))
+        }
+    }
+}
+impl Drop for HttpHandle {
+    fn drop(&mut self) {
+        unsafe {
+            WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+fn http_get(
+    host: &str,
+    port: u16,
+    path: &str,
+    local_password: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    if local_password.is_some() && host != "127.0.0.1" {
+        return Err(io::Error::other(
+            "Local API credentials must stay on loopback.",
+        ));
+    }
+    let check = |ok| {
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    let agent = wide("qSwitch/0.1");
+    let host = wide(host);
+    let verb = wide("GET");
+    let path = wide(path);
+    unsafe {
+        // Separate direct sessions; no proxy, cookies, or credential-bearing redirects.
+        let session = HttpHandle::new(WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ))?;
+        check(WinHttpSetTimeouts(session.0, 1000, 1000, 2000, 2000))?;
+        let connection = HttpHandle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
+        let request = HttpHandle::new(WinHttpOpenRequest(
+            connection.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        let redirects: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        check(WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirects as *const u32).cast(),
+            4,
+        ))?;
+        let disable: u32 = WINHTTP_DISABLE_COOKIES
+            | WINHTTP_DISABLE_REDIRECTS
+            | if local_password.is_none() {
+                WINHTTP_DISABLE_AUTHENTICATION
+            } else {
+                0
+            };
+        check(WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&disable as *const u32).cast(),
+            4,
+        ))?;
+        if let Some(password) = local_password {
+            // Riot's self-signed local API only; public image downloads retain normal TLS checks.
+            let security: u32 =
+                SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+            check(WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_SECURITY_FLAGS,
+                (&security as *const u32).cast(),
+                4,
+            ))?;
+            let user = wide("riot");
+            let password = wide(password);
+            check(WinHttpSetCredentials(
+                request.0,
+                WINHTTP_AUTH_TARGET_SERVER,
+                WINHTTP_AUTH_SCHEME_BASIC,
+                user.as_ptr(),
+                password.as_ptr(),
+                std::ptr::null_mut(),
+            ))?;
+        }
+        check(WinHttpSendRequest(
+            request.0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+        ))?;
+        check(WinHttpReceiveResponse(request.0, std::ptr::null_mut()))?;
+        let mut status: u32 = 0;
+        let mut size = 4;
+        check(WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut status as *mut u32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+        ))?;
+        if status != 200 {
+            return Err(io::Error::other(format!(
+                "Avatar request returned HTTP {status}."
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bytes = vec![];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Avatar response timed out.",
+                ));
+            }
+            let mut available = 0;
+            check(WinHttpQueryDataAvailable(request.0, &mut available))?;
+            if available == 0 {
+                break;
+            }
+            if bytes.len() + available as usize > limit {
+                return Err(io::Error::other("Avatar response exceeds its size limit."));
+            }
+            let offset = bytes.len();
+            bytes.resize(offset + available as usize, 0);
+            let mut read = 0;
+            check(WinHttpReadData(
+                request.0,
+                bytes[offset..].as_mut_ptr().cast(),
+                available,
+                &mut read,
+            ))?;
+            bytes.truncate(offset + read as usize);
+            if read == 0 {
+                break;
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+// Deliberately not Debug: the short-lived local API password must never enter logs.
+struct LocalApi {
+    pid: u32,
+    port: u16,
+    password: String,
+}
+fn parse_local_api(text: &str) -> io::Result<LocalApi> {
+    let fields = text.trim().split(':').collect::<Vec<_>>();
+    if fields.len() != 5
+        || ![RIOT_ELECTRON, RIOT_SERVICE].contains(&fields[0])
+        || fields[4] != "https"
+    {
+        return Err(io::Error::other("Unsupported Riot local API lockfile."));
+    }
+    let pid = fields[1].parse::<u32>().ok().filter(|v| *v > 0);
+    let port = fields[2].parse::<u16>().ok().filter(|v| *v > 0);
+    match (pid, port) {
+        (Some(pid), Some(port))
+            if !fields[3].is_empty()
+                && fields[3].len() <= 256
+                && !fields[3].chars().any(char::is_control) =>
+        {
+            Ok(LocalApi {
+                pid,
+                port,
+                password: fields[3].into(),
+            })
+        }
+        _ => Err(io::Error::other(
+            "Invalid Riot local API connection details.",
+        )),
+    }
+}
+
+fn icon_id(bytes: &[u8]) -> io::Result<u32> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("Invalid Riot avatar metadata."))?;
+    value
+        .pointer("/userInfo/lol_account/profile_icon")
+        .and_then(|v| v.as_u64())
+        .and_then(|id| id.try_into().ok())
+        .ok_or_else(|| io::Error::other("League icon is not available for the signed-in account."))
+}
+
+fn current_icon() -> io::Result<u32> {
+    let lockfile =
+        known_folder(&FOLDERID_LocalAppData)?.join("Riot Games/Riot Client/Config/lockfile");
+    let mut text = String::new();
+    fs::File::open(&lockfile)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Riot Client local avatar API is unavailable: {e}"),
+            )
+        })?
+        .take(4097)
+        .read_to_string(&mut text)?;
+    if text.len() > 4096 {
+        return Err(io::Error::other("Riot local API lockfile is too large."));
+    }
+    let api = parse_local_api(&text)?;
+    if !processes(&[RIOT_SERVICE, RIOT_ELECTRON])?
+        .iter()
+        .any(|(pid, _)| *pid == api.pid)
+    {
+        return Err(io::Error::other("Riot Client is not running."));
+    }
+    let bytes = http_get(
+        "127.0.0.1",
+        api.port,
+        RIOT_AVATAR_SESSION,
+        Some(&api.password),
+        512 * 1024,
+    )?;
+    // Read only the icon ID; never persist or log the response or credentials.
+    icon_id(&bytes)
+}
+
+fn download_icon(id: u32) -> io::Result<Vec<u8>> {
+    let versions = http_get(ICON_HOST, 443, "/api/versions.json", None, 64 * 1024)?;
+    let versions: Vec<String> = serde_json::from_slice(&versions)
+        .map_err(|_| io::Error::other("Invalid public icon version list."))?;
+    let version = versions
+        .first()
+        .filter(|v| valid_icon_version(v))
+        .ok_or_else(|| io::Error::other("Unsupported public icon version."))?;
+    http_get(
+        ICON_HOST,
+        443,
+        &format!("/cdn/{version}/img/profileicon/{id}.png"),
+        None,
+        2 * 1024 * 1024,
+    )
+}
+
+fn valid_icon_version(version: &str) -> bool {
+    version.len() <= 32
+        && version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn capture_icon() -> Option<u32> {
+    match current_icon() {
+        Ok(id) => {
+            log::debug!("avatar.metadata.ready icon_id={id}");
+            Some(id)
+        }
+        Err(error) => {
+            log::warn!("avatar.metadata.unavailable error={error}");
+            None
+        }
+    }
+}
+
+fn update_avatar(store: &Store, name: &str, icon: Option<u32>, clear_previous: bool) -> bool {
+    let update = (|| {
+        if clear_previous {
+            store.clear_avatar(name)?;
+        }
+        let id =
+            icon.ok_or_else(|| io::Error::other("Riot Client did not provide a League icon."))?;
+        let bytes = match store.cached_icon(id)? {
+            Some(bytes) => bytes,
+            None => download_icon(id)?,
+        };
+        store.set_avatar(name, id, &bytes)
+    })();
+    if let Err(error) = update {
+        log::warn!("avatar.update.failed profile={name:?} error={error}");
+        false
+    } else {
+        log::debug!("avatar.update.complete profile={name:?}");
+        true
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Product {
@@ -354,6 +665,7 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                     "Confirm overwriting the existing profile first.",
                 ));
             }
+            let icon = capture_icon();
             close_processes().map_err(|e| {
                 io::Error::new(e.kind(), format!("Cannot save account {name}: {e}"))
             })?;
@@ -367,7 +679,15 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                     ),
                 )
             })?;
-            Ok(format!("Saved profile {name}."))
+            let avatar_ready = update_avatar(store, &name, icon, true);
+            Ok(format!(
+                "Saved profile {name}.{}",
+                if avatar_ready {
+                    ""
+                } else {
+                    " League avatar unavailable; open Riot Client and save again to capture it."
+                }
+            ))
         }
         Operation::Prepare => {
             log::info!("account.prepare.begin");
@@ -417,6 +737,7 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 product.process()
             );
             thread::sleep(Duration::from_secs(2));
+            let icon = capture_icon();
             log::info!("account.backup.begin profile={name:?}");
             let backup = store.backup(&name);
             match &backup {
@@ -424,6 +745,9 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 Err(error) => log::error!("account.backup.failed profile={name:?} error={error}"),
             }
             let cleanup = close_processes();
+            if backup.is_ok() && icon.is_some() {
+                update_avatar(store, &name, icon, false);
+            }
             match (backup, cleanup) {
                 (Ok(()), Ok(())) => Ok(format!(
                     "{} closed. Profile {name} backed up.",
@@ -456,6 +780,44 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_metadata_and_lockfile_are_validated_without_echoing_secrets() {
+        let api = parse_local_api("Riot Client:123:456:fixture-password:https").unwrap();
+        assert_eq!((api.pid, api.port), (123, 456));
+        for value in [
+            "Riot Client:0:456:fixture-password:https",
+            "Riot Client:123:0:fixture-password:https",
+            "Riot Client:123:70000:fixture-password:https",
+            "Riot Client:123:456:fixture-password:http",
+            "Other:123:456:fixture-password:https",
+        ] {
+            let error = parse_local_api(value).err().unwrap();
+            assert!(!error.to_string().contains("fixture-password"));
+        }
+        assert_eq!(icon_id(br#"{"userInfo":{"lol_account":{"profile_icon":5027}},"unrelated":"not-for-logging"}"#).unwrap(), 5027);
+        let error = icon_id(br#"{"userInfo":{"lol_account":{"profile_icon":"not-for-logging"}}}"#)
+            .unwrap_err();
+        assert!(!error.to_string().contains("not-for-logging"));
+        assert!(icon_id(br#"{"userInfo":null}"#).is_err());
+    }
+
+    #[test]
+    fn avatar_download_cannot_forward_local_credentials_or_inject_paths() {
+        assert!(http_get(ICON_HOST, 443, "/", Some("fixture-password"), 1024).is_err());
+        assert!(valid_icon_version("16.24.1"));
+        for version in [
+            "",
+            "16.24",
+            "16..1",
+            "../../Data",
+            "16.24.1/other",
+            "https://elsewhere",
+            "16.24.1?x",
+        ] {
+            assert!(!valid_icon_version(version));
+        }
+    }
 
     #[test]
     fn access_denied_during_exit_is_retried_until_process_is_gone() {

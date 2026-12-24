@@ -1,12 +1,12 @@
 // Text editing adapted from GPUI 0.3.0 examples/input.rs (Apache-2.0).
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    SharedString, Style, StyledImage, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WindowBounds, WindowOptions, actions, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 use unicode_segmentation::*;
 
@@ -731,6 +731,7 @@ pub struct Switcher {
     focus: FocusHandle,
     store: Option<Store>,
     profiles: Vec<String>,
+    avatars: HashMap<String, Arc<Path>>,
     input: Entity<TextInput>,
     add_step: AddAccountStep,
     pending: Option<(Operation, String)>,
@@ -762,6 +763,7 @@ impl Switcher {
             focus,
             store,
             profiles: vec![],
+            avatars: HashMap::new(),
             input,
             add_step: AddAccountStep::Closed,
             pending: None,
@@ -812,12 +814,27 @@ impl Switcher {
         let task = cx.background_executor().spawn(async move {
             let result = operation.map(|op| riot::execute(&store, op)).transpose();
             let list = store.list();
-            (result, list)
+            let mut avatars = HashMap::new();
+            if let Ok(names) = &list {
+                for name in names {
+                    match store.avatar_path(name) {
+                        Ok(Some(path)) => {
+                            avatars.insert(name.clone(), Arc::<Path>::from(path));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("avatar.cached.unavailable profile={name:?} error={error}")
+                        }
+                    }
+                }
+            }
+            (result, list, avatars)
         });
         cx.spawn(async move |entity, cx| {
-            let (result, list) = task.await;
+            let (result, list, avatars) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 view.busy = false;
+                view.avatars = avatars;
                 if let Some(operation) = &completed_operation {
                     view.add_step = view.add_step.after_operation(operation, result.is_ok());
                 }
@@ -1028,6 +1045,27 @@ impl Render for Switcher {
         }
         for (index, name) in self.profiles.iter().enumerate() {
             let hue = [0x2f7bf5, 0xe8573f, 0x8b5cf6, 0xf2a516][index % 4];
+            let placeholder = move || {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family("Consolas")
+                    .text_size(px(11.))
+                    .bg(rgb(hue))
+                    .text_color(rgb(0x000000))
+                    .child(format!("{:02}", index + 1))
+                    .into_any_element()
+            };
+            let avatar = match self.avatars.get(name) {
+                Some(path) => gpui::img(path.clone())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .with_fallback(placeholder)
+                    .into_any_element(),
+                None => placeholder(),
+            };
             list = list.child(
                 div()
                     .id(("profile", index))
@@ -1042,12 +1080,11 @@ impl Render for Switcher {
                     .border_color(rgb(ink).opacity(0.16))
                     .child(
                         div()
-                            .font_family("Consolas")
-                            .text_size(px(11.))
-                            .p_2()
-                            .bg(rgb(hue))
-                            .text_color(rgb(0x000000))
-                            .child(format!("{:02}", index + 1)),
+                            .size(px(48.))
+                            .border_1()
+                            .border_color(rgb(ink).opacity(0.16))
+                            .overflow_hidden()
+                            .child(avatar),
                     )
                     .child(
                         div()

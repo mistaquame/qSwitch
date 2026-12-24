@@ -6,6 +6,41 @@ use std::{
     time::Duration,
 };
 
+const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+
+fn validate_avatar(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() as u64 > AVATAR_LIMIT {
+        return Err(invalid("Avatar image is too large."));
+    }
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|_| invalid("Avatar is not a valid, bounded PNG image."))?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("Avatar cache has no parent."))?;
+    fs::create_dir_all(parent)?;
+    let staging = temporary(parent)?;
+    let file = staging.join("value");
+    let result = (|| {
+        fs::write(&file, bytes)?;
+        retry(|| fs::rename(&file, path))
+    })();
+    let cleanup = remove_tree(&staging);
+    result?;
+    cleanup
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -270,6 +305,75 @@ impl Store {
     pub fn new(root: PathBuf, active: PathBuf) -> Self {
         Self { root, active }
     }
+
+    fn avatar_root(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("Avatars"))
+    }
+
+    pub fn cached_icon(&self, icon: u32) -> io::Result<Option<Vec<u8>>> {
+        let path = self
+            .avatar_root()?
+            .join("images")
+            .join(format!("{icon}.png"));
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > AVATAR_LIMIT {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        Ok(validate_avatar(&bytes).is_ok().then_some(bytes))
+    }
+
+    pub fn set_avatar(&self, name: &str, icon: u32, bytes: &[u8]) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Cannot attach an avatar to a missing profile."))?;
+        validate_avatar(bytes)?;
+        let root = self.avatar_root()?;
+        write_atomic(&root.join("images").join(format!("{icon}.png")), bytes)?;
+        write_atomic(
+            &root.join(format!("{name}.icon")),
+            icon.to_string().as_bytes(),
+        )
+    }
+
+    pub fn clear_avatar(&self, name: &str) -> io::Result<()> {
+        let name = validate_name(name)?;
+        let path = self.avatar_root()?.join(format!("{name}.icon"));
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn avatar_path(&self, name: &str) -> io::Result<Option<PathBuf>> {
+        let name = validate_name(name)?;
+        let root = self.avatar_root()?;
+        let mapping = root.join(format!("{name}.icon"));
+        if !mapping.try_exists()? {
+            return Ok(None);
+        }
+        if metadata(&mapping)?.len() > 16 {
+            return Err(invalid("Invalid cached avatar ID."));
+        }
+        let icon = fs::read_to_string(mapping)?
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| invalid("Invalid cached avatar ID."))?;
+        let path = root.join("images").join(format!("{icon}.png"));
+        if path.try_exists()? && metadata(&path)?.is_file() {
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
+    }
     pub fn list(&self) -> io::Result<Vec<String>> {
         if !self.root.try_exists()? {
             return Ok(vec![]);
@@ -326,13 +430,92 @@ impl Store {
         replace_tree(&self.active, &self.profile(name)?)
     }
     pub fn delete(&self, name: &str) -> io::Result<()> {
-        remove_tree(&self.profile(name)?)
+        let path = self.profile(name)?;
+        let canonical_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| invalid("Invalid profile name."))?;
+        remove_tree(&path)?;
+        if let Err(error) = self.clear_avatar(canonical_name) {
+            log::warn!("avatar.delete.failed profile={name:?} error={error}");
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn png(width: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, 2, image::Rgba([32, 96, 128, 255]));
+        let mut bytes = io::Cursor::new(vec![]);
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn avatars_are_cached_outside_session_data_and_follow_profile_lifecycle() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        store.save("Other", false).unwrap();
+        let bytes = png(2);
+        store.set_avatar("MAIN", 5027, &bytes).unwrap();
+        assert_eq!(store.cached_icon(5027).unwrap(), Some(bytes.clone()));
+        assert_eq!(
+            store
+                .avatar_path("Main")
+                .unwrap()
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "5027.png"
+        );
+        store.set_avatar("Main", 29, &bytes).unwrap();
+        store.set_avatar("Other", 29, &bytes).unwrap();
+        assert_eq!(
+            store
+                .avatar_path("Main")
+                .unwrap()
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "29.png"
+        );
+        store.swap_in("Main").unwrap();
+        assert_eq!(fs::read_dir(&store.active).unwrap().count(), 1);
+        assert!(!store.active.join("Main.icon").exists());
+        store.clear_avatar("Main").unwrap();
+        assert!(store.avatar_path("Main").unwrap().is_none());
+        store.set_avatar("Main", 29, &bytes).unwrap();
+        store.delete("MAIN").unwrap();
+        assert!(store.avatar_path("Main").unwrap().is_none());
+        assert!(store.avatar_path("Other").unwrap().unwrap().is_file());
+    }
+
+    #[test]
+    fn malformed_avatar_data_does_not_replace_a_good_cached_image() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        store.set_avatar("Main", 29, &png(2)).unwrap();
+        assert!(store.set_avatar("Main", 99, b"not an image").is_err());
+        assert!(store.set_avatar("Main", 99, &png(513)).is_err());
+        assert!(store.set_avatar("../outside", 99, &png(2)).is_err());
+        assert_eq!(
+            store
+                .avatar_path("Main")
+                .unwrap()
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "29.png"
+        );
+        fs::write(store.avatar_root().unwrap().join("Main.icon"), "../../Data").unwrap();
+        assert!(store.avatar_path("Main").is_err());
+        assert!(store.active.join("nested/session").is_file());
+    }
     fn setup() -> (tempfile::TempDir, Store) {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().join("Profiles"), temp.path().join("Data"));

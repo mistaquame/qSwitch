@@ -29,6 +29,20 @@ closing and never continues session work while one is still running. Close a
 blocked process manually and retry. If Riot was started as administrator,
 qSwitch needs matching permissions to close it.
 
+Profile pictures use League summoner icons. qSwitch reads the icon ID from the
+signed-in Riot Client before closing it to save a profile, then caches the public
+PNG from Riot's Data Dragon CDN. League does not need to be running. Existing
+profiles get an icon when saved again, or after a tracked game exits. If the
+lookup or download is unavailable, the session operation still completes and
+qSwitch uses a cached icon or numbered placeholder. An overwritten profile does not keep the
+previous account's icon when the new account's icon cannot be obtained.
+
+Avatar metadata and images live under `qSwitch/Avatars` next to `Profiles` in
+Roaming AppData, and are never copied into Riot's `Data` directory. Only a numeric
+icon ID is sent to the public image CDN. The temporary local API password is
+used only on loopback; redirects and proxy forwarding are disabled, and neither
+that password nor the local metadata response is logged or saved.
+
 Launching closes Riot processes, swaps the selected session in, and tracks the
 game until it exits. Keep qSwitch open until its backup finishes. The app blocks
 normal window closure during operations; forced termination, Windows shutdown,
