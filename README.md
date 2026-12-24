@@ -23,6 +23,12 @@ Saved accounts are preserved during the reset. Failed operations keep the
 current setup step open for retry, and replacing an existing account requires
 confirmation. Do not use Riot's **Sign Out** action: it revokes the saved token.
 
+If saving reports access denied, the error identifies the blocked Riot process
+or session path. qSwitch waits up to ten seconds for Riot processes to finish
+closing and never continues session work while one is still running. Close a
+blocked process manually and retry. If Riot was started as administrator,
+qSwitch needs matching permissions to close it.
+
 Launching closes Riot processes, swaps the selected session in, and tracks the
 game until it exits. Keep qSwitch open until its backup finishes. The app blocks
 normal window closure during operations; forced termination, Windows shutdown,

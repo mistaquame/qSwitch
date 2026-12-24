@@ -160,7 +160,7 @@ fn client_path() -> io::Result<PathBuf> {
     ))
 }
 
-fn processes(names: &[&str]) -> io::Result<Vec<u32>> {
+fn processes(names: &[&str]) -> io::Result<Vec<(u32, String)>> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -181,7 +181,7 @@ fn processes(names: &[&str]) -> io::Result<Vec<u32>> {
             .iter()
             .any(|n| exe.eq_ignore_ascii_case(&format!("{n}.exe")))
         {
-            found.push(entry.th32ProcessID);
+            found.push((entry.th32ProcessID, exe));
         }
         next = unsafe { Process32NextW(snapshot.0, &mut entry) };
     }
@@ -193,42 +193,92 @@ fn processes(names: &[&str]) -> io::Result<Vec<u32>> {
 }
 
 fn close_processes() -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let ids = processes(RIOT_PROCESSES)?;
-        if ids.is_empty() {
+    close_processes_with(
+        || processes(RIOT_PROCESSES),
+        terminate_process,
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+    )
+}
+
+fn terminate_process(id: u32) -> io::Result<()> {
+    let raw = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
             return Ok(());
         }
-        for id in ids {
-            let raw = unsafe {
-                OpenProcess(
-                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    id,
-                )
-            };
-            if raw.is_null() {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                    continue;
-                }
-                return Err(error);
-            }
-            let process = Handle(raw);
-            if unsafe { TerminateProcess(process.0, 0) } == 0 {
-                let error = io::Error::last_os_error();
-                if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0 {
-                    return Err(error);
-                }
+        return Err(error);
+    }
+    let process = Handle(raw);
+    if unsafe { TerminateProcess(process.0, 0) } == 0 {
+        let error = io::Error::last_os_error();
+        if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0 {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn close_processes_with(
+    mut scan: impl FnMut() -> io::Result<Vec<(u32, String)>>,
+    mut terminate: impl FnMut(u32) -> io::Result<()>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let running = scan().map_err(|e| {
+            io::Error::new(e.kind(), format!("Cannot enumerate Riot processes: {e}"))
+        })?;
+        if running.is_empty() {
+            return Ok(());
+        }
+        let mut failures = vec![];
+        for (id, _) in &running {
+            if let Err(error) = terminate(*id) {
+                failures.push((*id, error));
             }
         }
+        // Windows can deny access while a killed process is finishing its exit.
+        // Only a fresh empty snapshot permits session work to continue.
         if Instant::now() >= deadline {
+            let remaining = scan().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("Cannot verify that Riot processes have closed: {e}"),
+                )
+            })?;
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            for (id, error) in failures {
+                if let Some((_, name)) = remaining.iter().find(|(pid, _)| *pid == id) {
+                    let advice = if error.kind() == io::ErrorKind::PermissionDenied {
+                        " Close it manually. If Riot was started as administrator, qSwitch needs matching permissions."
+                    } else {
+                        " Close it manually and retry."
+                    };
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("Could not close {name} (PID {id}): {error}.{advice}"),
+                    ));
+                }
+            }
+            let names = remaining
+                .iter()
+                .map(|(id, name)| format!("{name} (PID {id})"))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Riot processes did not close within 10 seconds. No session data was changed.",
+                format!(
+                    "Riot processes did not close within {} seconds: {names}. Close them manually and retry.",
+                    timeout.as_secs()
+                ),
             ));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(poll_interval);
     }
 }
 
@@ -252,14 +302,34 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
     match operation {
         Operation::Save { name, overwrite } => {
             crate::profiles::validate_name(&name)?;
-            if store.existing(&name)?.is_some() && !overwrite {
+            let existing = store.existing(&name).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Could not check saved accounts in {}: {e}",
+                        store.root.display()
+                    ),
+                )
+            })?;
+            if existing.is_some() && !overwrite {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "Confirm overwriting the existing profile first.",
                 ));
             }
-            close_processes()?;
-            store.save(&name, overwrite)?;
+            close_processes().map_err(|e| {
+                io::Error::new(e.kind(), format!("Cannot save account {name}: {e}"))
+            })?;
+            store.save(&name, overwrite).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Could not save account {name} from {} to {}: {e}",
+                        store.active.display(),
+                        store.root.display()
+                    ),
+                )
+            })?;
             Ok(format!("Saved profile {name}."))
         }
         Operation::Prepare => {
@@ -321,6 +391,68 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_denied_during_exit_is_retried_until_process_is_gone() {
+        let mut scans = 0;
+        let mut attempts = 0;
+        close_processes_with(
+            || {
+                scans += 1;
+                Ok(if scans < 3 {
+                    vec![(123, "RiotClientServices.exe".into())]
+                } else {
+                    vec![]
+                })
+            },
+            |_| {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32))
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(scans, 3);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn persistent_access_denied_reports_process_and_original_error() {
+        let error = close_processes_with(
+            || Ok(vec![(123, "RiotClientServices.exe".into())]),
+            |_| Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(message.contains("RiotClientServices.exe (PID 123)"));
+        assert!(message.contains("os error 5"));
+        assert!(message.contains("Close it manually"));
+    }
+
+    #[test]
+    fn successful_termination_request_still_waits_for_exit() {
+        let mut scans = 0;
+        close_processes_with(
+            || {
+                scans += 1;
+                Ok(if scans < 3 {
+                    vec![(123, "RiotClientServices.exe".into())]
+                } else {
+                    vec![]
+                })
+            },
+            |_| Ok(()),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(scans, 3);
+    }
+
     #[test]
     fn launch_arguments() {
         assert_eq!(

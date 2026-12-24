@@ -10,6 +10,13 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+fn path_error(action: &str, path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{action} {}: {error}", path.display()),
+    )
+}
+
 pub fn validate_name(input: &str) -> io::Result<String> {
     // Whitespace around a name is trimmed, but Windows-ambiguous endings are rejected.
     if input.chars().any(char::is_control) {
@@ -75,7 +82,7 @@ pub fn retry<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 fn metadata(path: &Path) -> io::Result<fs::Metadata> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = fs::symlink_metadata(path).map_err(|e| path_error("Cannot inspect", path, e))?;
     use std::os::windows::fs::MetadataExt;
     if meta.file_attributes() & 0x400 != 0 {
         return Err(invalid(format!(
@@ -90,7 +97,7 @@ fn check_tree(path: &Path) -> io::Result<()> {
     if !metadata(path)?.is_dir() {
         return Err(invalid(format!("Not a session folder: {}", path.display())));
     }
-    for entry in fs::read_dir(path)? {
+    for entry in fs::read_dir(path).map_err(|e| path_error("Cannot list", path, e))? {
         let entry = entry?;
         let meta = metadata(&entry.path())?;
         if meta.is_dir() {
@@ -103,15 +110,21 @@ fn check_tree(path: &Path) -> io::Result<()> {
 }
 
 fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(source)? {
+    for entry in fs::read_dir(source).map_err(|e| path_error("Cannot list", source, e))? {
         let entry = entry?;
         let from = entry.path();
         let to = target.join(entry.file_name());
         if metadata(&from)?.is_dir() {
-            fs::create_dir(&to)?;
+            fs::create_dir(&to)
+                .map_err(|e| path_error("Cannot create session directory", &to, e))?;
             copy_tree(&from, &to)?;
         } else {
-            retry(|| fs::copy(&from, &to))?;
+            retry(|| fs::copy(&from, &to)).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("Cannot copy {} to {}: {e}", from.display(), to.display()),
+                )
+            })?;
         }
     }
     Ok(())
@@ -123,6 +136,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     }
     check_tree(path)?;
     retry(|| fs::remove_dir_all(path))
+        .map_err(|e| path_error("Cannot remove session directory", path, e))
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -139,7 +153,13 @@ fn temporary(parent: &Path) -> io::Result<PathBuf> {
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(path_error(
+                    "Cannot create temporary session directory",
+                    &path,
+                    e,
+                ));
+            }
         }
     }
 }
@@ -149,14 +169,18 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| invalid("Missing target parent."))?;
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent)
+        .map_err(|e| path_error("Cannot create session storage", parent, e))?;
     // Canonical paths also catch roots supplied through junctions.
-    let source_real = fs::canonicalize(source)?;
-    let target_real = fs::canonicalize(parent)?.join(
-        target
-            .file_name()
-            .ok_or_else(|| invalid("Missing target name."))?,
-    );
+    let source_real = fs::canonicalize(source)
+        .map_err(|e| path_error("Cannot resolve session directory", source, e))?;
+    let target_real = fs::canonicalize(parent)
+        .map_err(|e| path_error("Cannot resolve session storage", parent, e))?
+        .join(
+            target
+                .file_name()
+                .ok_or_else(|| invalid("Missing target name."))?,
+        );
     if source_real.starts_with(&target_real) || target_real.starts_with(&source_real) {
         return Err(invalid("Session source and target must not overlap."));
     }
@@ -174,7 +198,11 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
         fs::remove_dir(&old)?;
         if let Err(error) = retry(|| fs::rename(target, &old)) {
             let _ = remove_tree(&staging);
-            return Err(error);
+            return Err(path_error(
+                "Cannot move previous session aside",
+                target,
+                error,
+            ));
         }
         Some(old)
     } else {
@@ -330,7 +358,9 @@ mod tests {
         assert!(store.swap_in("missing").is_err());
         assert!(store.active.join("nested/session").exists());
         remove_tree(&store.active).unwrap();
-        assert!(store.save("Main", true).is_err());
+        let error = store.save("Main", true).unwrap_err().to_string();
+        assert!(error.contains("Cannot read session"));
+        assert!(error.contains(&store.active.display().to_string()));
         assert!(store.backup("Main").is_err());
         assert!(store.root.join("Main/nested/session").exists());
         assert!(store.save("Other", false).is_err());
@@ -373,7 +403,18 @@ mod tests {
             .share_mode(0)
             .open(store.active.join("nested/session"))
             .unwrap();
-        assert!(store.save("Main", true).is_err());
+        let error = store.save("Main", true).unwrap_err().to_string();
+        assert!(error.contains("Cannot copy"));
+        assert!(
+            error.contains(
+                &store
+                    .active
+                    .join("nested")
+                    .join("session")
+                    .display()
+                    .to_string()
+            )
+        );
         assert_eq!(
             fs::read_to_string(store.root.join("Main/nested/session")).unwrap(),
             "fixture-a"
