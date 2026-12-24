@@ -94,7 +94,7 @@ Scale observed on the site:
 - Content max width `1280px`, centered, with `1px` vertical `line` borders on the left/right (the frame is visible on desktop).
 - Gutter padding: `24px` (`px-6`) on small, `40px` (`px-10`) from md.
 - qSwitch's `48px` title strip is a full-width bar with bottom `1px line` border: left-aligned logo mark (`18px` outlined square with an `8px` accent-blue square in the bottom-right), `Archivo` `qSwitch` wordmark, a hairline divider, the `RIOT ACCOUNT PROFILES` HUD label, and the saved count (`03 SAVED`) before the three `48×48px` window controls. Window controls are cells separated by `1px line` borders; Close inverts to `danger`/`on-danger` on hover.
-- The centered content frame holds a `32px` eyebrow bar with bottom `1px line` border: `01 / PROFILES` on the left and a factual mono caption (`03 SAVED · LOCAL ONLY`) on the right. Section numbers and captions use `faint`.
+- The centered content frame holds a `32px` eyebrow bar with bottom `1px line` border: `01 / PROFILES` on the left and a factual mono caption (`03 SAVED · v0.1.1`) on the right. Section numbers and captions use `faint`; the version comes from `CARGO_PKG_VERSION`.
 - Full-bleed horizontal `1px line` rules separate sections. At the frame's top corners, registration **ticks** (`11×11px`, drawn by `1×11px` and `11×1px` lines in `line-strong`) sit flush over the rails.
 - Vertical rhythm is generous: hero padding `32px` top / `24px` bottom / `40px` horizontal; list rows `18px` vertical padding with `1px line` dividers; grid gaps are `1px` because borders serve as separators. Cards sit flush in a bordered grid rather than floating.
 - Hit targets: buttons and window controls are `48px` tall; rows wrap actions onto another line on narrow windows.
@@ -105,6 +105,7 @@ Scale observed on the site:
 ### Buttons
 - **Primary**: `invert-bg` fill, `invert-fg` text, no border, square. Mono semibold uppercase `11px`, icon `16px` stroke glyph, gap `8px`, height `48px`, horizontal padding `24px`. Hover: `opacity 0.85`. Disabled: `opacity 0.42`, not focusable, and labeled "Unavailable while another action is active." for assistive tech.
 - **Secondary / outline**: `bg` fill, `1px line-strong` border, `ink` text. Hover: becomes `invert-bg`/`invert-fg`.
+- **Game launch buttons**: filled with each game's logo color — brightened League of Legends logo blue `#2ea5fa` for **LAUNCH LEAGUE** and VALORANT logo red `#ff4655` for **LAUNCH VALORANT** — both with `#101014` text/icon (over 5:1 contrast), square, `48px` tall, hover `opacity 0.85`, disabled `opacity 0.42`. These brand fills are used only for their respective launch buttons.
 - **Danger outline** (row Delete): `bg` fill, `danger` border and text, trash icon. Hover: `danger` fill with `on-danger` text/icon.
 - **Danger** (confirm dialogs): `danger` fill with `on-danger` text/icon, used for destructive confirmation actions.
 - **Destructive** actions: deleting a profile, overwriting an existing profile, and preparing a new account (clearing the active login) all require a confirmation dialog whose primary button uses an action-specific label (`DELETE PROFILE`, `OVERWRITE ACCOUNT`, `PREPARE NEW ACCOUNT`).
@@ -117,7 +118,7 @@ Scale observed on the site:
 
 ### Profile/list items (qSwitch adaptation)
 - Frame the list inside the bordered `1280px` rail; each profile is a full-width row divided by a `1px line`, background `bg`.
-- Row content: `24px` `--app` index chip, `52px` square avatar (cached League icon, or a `--app` placeholder with the index number), then the profile name in `26px` Archivo semibold with a `SAVED RIOT SESSION · LOCAL ONLY` HUD label beneath it, and a right-aligned action cluster: `LAUNCH LEAGUE` (primary invert), `LAUNCH VALORANT` (outline), `DELETE` (danger outline). Each launch/delete button has a `play`/`trash` stroke icon and an accessible label naming the profile.
+- Row content: `24px` `--app` index chip, `52px` square avatar (cached League icon, or a `--app` placeholder with the index number), then the profile name in `26px` Archivo semibold with a `LEAGUE LVL 472` HUD label in `muted` beneath it when the profile has a recorded League level (no metadata line when the profile has never started League), and a right-aligned action cluster: `LAUNCH LEAGUE` (primary invert), `LAUNCH VALORANT` (outline), `DELETE` (danger outline). Each launch/delete button has a `play`/`trash` stroke icon and an accessible label naming the profile.
 - Hover: row background switches to `bg-sunken`, the top edge reveals a `2px` `--app` rule, and the profile name picks up `--app-ink`. No lift or scale.
 - Header area: `38px` Archivo semibold "Profiles. One *switch*." with "switch" in `46px` Instrument Serif italic, an Inter `16px` lead in `muted`, then primary **ADD ACCOUNT** (`plus` icon) and outline **REFRESH** (`refresh` icon). The saved count also appears in the eyebrow bar and title strip.
 - Empty state: centered `bg-raised` bordered box (`max-width 520px`, `32px` padding), eyebrow `00 / ACCOUNTS`, heading "No accounts saved." in Archivo `30px`, one Inter `15px` sentence in `muted`, and a primary **ADD ACCOUNT** button.
@@ -128,17 +129,27 @@ Scale observed on the site:
 - Step dialogs use `02 / ADD ACCOUNT`, `02 / ADD ACCOUNT · SIGN IN`, `02 / ADD ACCOUNT · NAME`, and confirmation dialogs use `02 / CONFIRM`. The Add flow's three actions are Cancel, `LOG INTO ANOTHER ACCOUNT` (danger outline), and `SAVE CURRENT LOGIN` (primary).
 - Menus/popovers: `bg-raised`, `1px line`, square, HUD mono items with hover invert.
 
+### Update banner
+- Only when a newer GitHub release exists: a full-width strip directly under the eyebrow bar (`bg-sunken`, bottom `1px line`, `40px` horizontal padding, `12px` vertical). An `8px` `accent-ink` square leads a flex text block with the HUD label `UPDATE AVAILABLE · vX.Y.Z` in `accent-ink` and one Inter `14px` `muted` sentence (`A newer qSwitch release is available. You are running vA.B.C.`).
+- Right-aligned action cluster: primary **OPEN RELEASE** (`arrow-right` icon) and outline **LATER**. Both are disabled while a dialog or operation is active; the banner is non-modal and can be dismissed. It carries `Role::Banner` and an accessible label naming the version.
+
 ### Navigation / title strip
 - qSwitch's `48px` strip: logo mark, `qSwitch` wordmark, hairline divider, `RIOT ACCOUNT PROFILES` HUD label, saved count (`NO ACCOUNTS SAVED` or `03 SAVED`), then full-height `48×48px` Minimize / Maximize-Restore / Close cells separated by `1px line` borders. The left area is the window drag region with native snap-layout hit testing; window buttons remain reachable by click, Enter and Space.
 
 ### Icons
 - `16px` monochrome stroke icons drawn on GPUI canvas (`2px` stroke, round caps/joins) in `src/ui.rs`: plus, refresh, play, trash, check, arrow-right, close, minimize, maximize, restore. They inherit the parent text color, so hover/focus color changes apply automatically. No icon font or external icon dependency is bundled.
 
+## Particle background
+
+- `src/particles.rs` mounts a subtle interactive canvas layer inside `main`, behind the transparent `frame` and its content. It draws ~80 drifting dots in `t.accent` at `0.15–0.35` opacity (`1.2–2.8px` radius), wrapping at the edges. It must never sit above content or block clicks/focus.
+- Cursor proximity (`~120px`, strength `500`, damping `2.4`) gently pushes particles away; they relax back to their base drift. Optional connecting lines under `100px` are off by default and cap the particle count at 120.
+- Updates are timer-driven at `30 FPS` max with real-time `dt`, pause when the window is minimized or inactive, and are skipped when `App::reduce_motion` is set or the `particles::ENABLED` master switch is false (in which case no particle entity or frames exist). Keep per-frame work allocation-free and only notify the particle entity, never `Switcher`.
+
 ## Motion
 
 - Hover inversions, status changes and row rule changes apply immediately; there are no interpolated hover transitions in the current GPUI build.
 - Dialogs fade in with `opacity 0→1` over `160ms` ease-in-out using GPUI's `with_animation`. GPUI automatically renders a single static frame when reduced motion is enabled (`App::reduce_motion`), so the dialog still appears without animating.
-- **Reduced motion**: honor Windows "Show animations" off; disable transforms and nonessential animation, keep only state changes. Test any new animation against a reduced-motion frame.
+- **Reduced motion**: honor Windows "Show animations" off; disable transforms and nonessential animation, keep only state changes. The particle layer is not created when reduced motion is enabled; test any new animation against a reduced-motion frame.
 - Avoid: spring physics, overshoot, parallax, pulsing glow, skeleton shimmer, gradient text. Hover feedback is color/opacity only; no lifts.
 
 ## Imagery and illustration
@@ -151,7 +162,7 @@ Scale observed on the site:
 
 - Plain, confident, technical. Short declarative sentences, no exclamation marks, no marketing fluff.
 - Sentence case for headings and body; UPPERCASE only in HUD labels/buttons/chips.
-- Labels are concrete and match what happens: "Add account", "Save current login", "Log into another account", "Prepare new account", "Delete profile", "Launch League", "Launch Valorant", and action-specific confirmation buttons like "DELETE PROFILE" / "OVERWRITE ACCOUNT". Captions are factual mono metadata (`03 SAVED · LOCAL ONLY`, `SAVED RIOT SESSION · LOCAL ONLY`); don't invent timestamps or statuses.
+- Labels are concrete and match what happens: "Add account", "Save current login", "Log into another account", "Prepare new account", "Delete profile", "Launch League", "Launch Valorant", and action-specific confirmation buttons like "DELETE PROFILE" / "OVERWRITE ACCOUNT". Captions are factual mono metadata (`03 SAVED · v0.1.1`, `LEAGUE LVL 472`); don't invent timestamps, levels or statuses for accounts without recorded data.
 - Keep error text specific and actionable in `danger`, never vague ("Riot Client is running — close it and try again").
 
 ## Anti-patterns (do not ship)
@@ -185,6 +196,9 @@ InvertBg    = 0x101014    // dark 0xffffff
 InvertFg    = 0xf2f1ee    // dark 0x0b0b0c
 Danger      = 0xb3261e    // dark 0xff6259
 OnDanger    = 0xffffff    // dark 0x101014
+LeagueBlue  = 0x2ea5fa    // brightened League logo blue, launch button fill
+ValorantRed = 0xff4655    // VALORANT logo red, launch button fill
+BrandInk    = 0x101014    // text/icon on game launch buttons
 Radius      = 0
 Border      = 1px Line / LineStrong
 ```

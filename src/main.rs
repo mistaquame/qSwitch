@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod devlog;
+mod particles;
 mod profiles;
 mod riot;
 mod ui;

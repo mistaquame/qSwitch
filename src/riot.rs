@@ -52,6 +52,14 @@ const VALORANT_ARGS: &[&str] = &[
 
 const RIOT_AVATAR_SESSION: &str = "/player-session-lifecycle/v1/session";
 const ICON_HOST: &str = "ddragon.leagueoflegends.com";
+const UPDATE_HOST: &str = "api.github.com";
+const UPDATE_PATH: &str = "/repos/mistaquame/qSwitch/releases/latest";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailableUpdate {
+    pub version: String,
+    pub url: String,
+}
 
 struct HttpHandle(*mut std::ffi::c_void);
 impl HttpHandle {
@@ -181,7 +189,7 @@ fn http_get(
         ))?;
         if status != 200 {
             return Err(io::Error::other(format!(
-                "Avatar request returned HTTP {status}."
+                "HTTP request returned HTTP {status}."
             )));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -190,7 +198,7 @@ fn http_get(
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Avatar response timed out.",
+                    "HTTP response timed out.",
                 ));
             }
             let mut available = 0;
@@ -199,7 +207,7 @@ fn http_get(
                 break;
             }
             if bytes.len() + available as usize > limit {
-                return Err(io::Error::other("Avatar response exceeds its size limit."));
+                return Err(io::Error::other("HTTP response exceeds its size limit."));
             }
             let offset = bytes.len();
             bytes.resize(offset + available as usize, 0);
@@ -263,7 +271,18 @@ fn icon_id(bytes: &[u8]) -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("League icon is not available for the signed-in account."))
 }
 
-fn current_icon() -> io::Result<u32> {
+fn summoner_level(bytes: &[u8]) -> io::Result<u32> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("Invalid Riot League level metadata."))?;
+    value
+        .pointer("/userInfo/lol_account/summoner_level")
+        .and_then(|v| v.as_u64())
+        .and_then(|level| level.try_into().ok())
+        .filter(|level| *level > 0)
+        .ok_or_else(|| io::Error::other("League level is not available for the signed-in account."))
+}
+
+fn current_session() -> io::Result<Vec<u8>> {
     let lockfile =
         known_folder(&FOLDERID_LocalAppData)?.join("Riot Games/Riot Client/Config/lockfile");
     let mut text = String::new();
@@ -271,7 +290,7 @@ fn current_icon() -> io::Result<u32> {
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("Riot Client local avatar API is unavailable: {e}"),
+                format!("Riot Client local API is unavailable: {e}"),
             )
         })?
         .take(4097)
@@ -286,15 +305,104 @@ fn current_icon() -> io::Result<u32> {
     {
         return Err(io::Error::other("Riot Client is not running."));
     }
-    let bytes = http_get(
+    http_get(
         "127.0.0.1",
         api.port,
         RIOT_AVATAR_SESSION,
         Some(&api.password),
         512 * 1024,
-    )?;
+    )
+}
+
+fn current_icon() -> io::Result<u32> {
     // Read only the icon ID; never persist or log the response or credentials.
-    icon_id(&bytes)
+    icon_id(&current_session()?)
+}
+
+fn current_league_level() -> io::Result<u32> {
+    // Read only the level; never persist or log the response or credentials.
+    summoner_level(&current_session()?)
+}
+
+fn version_parts(text: &str) -> Option<(u64, u64, u64)> {
+    let text = text.trim().trim_start_matches(['v', 'V']);
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn newer_version(latest: &str, current: &str) -> Option<String> {
+    let latest_parts = version_parts(latest)?;
+    let current_parts = version_parts(current)?;
+    if latest_parts > current_parts {
+        let (major, minor, patch) = latest_parts;
+        Some(format!("v{major}.{minor}.{patch}"))
+    } else {
+        None
+    }
+}
+
+fn valid_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/mistaquame/qSwitch/releases/")
+        && url.len() <= 512
+        && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn parse_latest_release(
+    bytes: &[u8],
+    current_version: &str,
+) -> io::Result<Option<AvailableUpdate>> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| io::Error::other("Invalid release metadata."))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let Some(version) = newer_version(tag, current_version) else {
+        return Ok(None);
+    };
+    let url = value
+        .get("html_url")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    if !valid_release_url(url) {
+        return Err(io::Error::other("Unsupported release link."));
+    }
+    Ok(Some(AvailableUpdate {
+        version,
+        url: url.to_owned(),
+    }))
+}
+
+pub fn check_for_update() -> io::Result<Option<AvailableUpdate>> {
+    let bytes = http_get(UPDATE_HOST, 443, UPDATE_PATH, None, 256 * 1024)?;
+    parse_latest_release(&bytes, env!("CARGO_PKG_VERSION"))
+}
+
+pub fn open_url(url: &str) -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let operation = wide("open");
+    let file = wide(url);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn download_icon(id: u32) -> io::Result<Vec<u8>> {
@@ -730,16 +838,37 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
             }
             log::info!("game.started process={}", product.process());
             // Direct-launch Riot Client can tear down its local API with the game, so
-            // capture the icon while the game is still running and only fall back at exit.
+            // capture metadata while the game is still running and fall back at exit.
             let mut icon = None;
             let mut next_icon_try = Instant::now();
+            let capture_level = matches!(product, Product::League);
+            let mut league_level = None;
+            let mut league_level_error = None;
+            let mut next_level_try = capture_level.then(Instant::now);
             while !processes(&[product.process()])?.is_empty() {
-                if icon.is_none() && Instant::now() >= next_icon_try {
+                let now = Instant::now();
+                if icon.is_none() && now >= next_icon_try {
                     if let Ok(id) = current_icon() {
                         log::debug!("avatar.metadata.ready icon_id={id}");
                         icon = Some(id);
                     }
                     next_icon_try = Instant::now() + Duration::from_secs(5);
+                }
+                if let Some(next_try) = next_level_try
+                    && now >= next_try
+                {
+                    match current_league_level() {
+                        Ok(level) => {
+                            log::debug!("level.metadata.ready game=League level={level}");
+                            league_level = Some(level);
+                            league_level_error = None;
+                            next_level_try = Some(Instant::now() + Duration::from_secs(60));
+                        }
+                        Err(error) => {
+                            league_level_error = Some(error);
+                            next_level_try = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                    }
                 }
                 thread::sleep(Duration::from_millis(500));
             }
@@ -747,8 +876,34 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 "game.exited process={} flush_wait_seconds=2",
                 product.process()
             );
+            if capture_level {
+                match current_league_level() {
+                    Ok(level) => {
+                        log::debug!("level.metadata.ready game=League level={level}");
+                        league_level = Some(level);
+                        league_level_error = None;
+                    }
+                    Err(error) => league_level_error = Some(error),
+                }
+            }
             thread::sleep(Duration::from_secs(2));
             let icon = icon.or_else(capture_icon);
+            if capture_level && league_level.is_none() {
+                match current_league_level() {
+                    Ok(level) => {
+                        log::debug!("level.metadata.ready game=League level={level}");
+                        league_level = Some(level);
+                        league_level_error = None;
+                    }
+                    Err(error) => league_level_error = Some(error),
+                }
+            }
+            if capture_level
+                && league_level.is_none()
+                && let Some(error) = &league_level_error
+            {
+                log::warn!("level.metadata.unavailable game=League error={error}");
+            }
             log::info!("account.backup.begin profile={name:?}");
             let backup = store.backup(&name);
             match &backup {
@@ -756,8 +911,20 @@ pub fn execute(store: &Store, operation: Operation) -> io::Result<String> {
                 Err(error) => log::error!("account.backup.failed profile={name:?} error={error}"),
             }
             let cleanup = close_processes();
-            if backup.is_ok() && icon.is_some() {
-                update_avatar(store, &name, icon, false);
+            if backup.is_ok() {
+                if icon.is_some() {
+                    update_avatar(store, &name, icon, false);
+                }
+                if capture_level && let Some(level) = league_level {
+                    match store.set_league_level(&name, level) {
+                        Ok(()) => log::debug!(
+                            "level.save.complete profile={name:?} game=League level={level}"
+                        ),
+                        Err(error) => {
+                            log::warn!("level.save.failed profile={name:?} error={error}")
+                        }
+                    }
+                }
             }
             match (backup, cleanup) {
                 (Ok(()), Ok(())) => Ok(format!(
@@ -811,6 +978,56 @@ mod tests {
             .unwrap_err();
         assert!(!error.to_string().contains("not-for-logging"));
         assert!(icon_id(br#"{"userInfo":null}"#).is_err());
+    }
+
+    #[test]
+    fn release_version_check_compares_semver_and_validates_links() {
+        let body = br#"{"tag_name":"v0.2.0","html_url":"https://github.com/mistaquame/qSwitch/releases/tag/v0.2.0"}"#;
+        assert_eq!(
+            parse_latest_release(body, "0.1.0").unwrap(),
+            Some(AvailableUpdate {
+                version: "v0.2.0".into(),
+                url: "https://github.com/mistaquame/qSwitch/releases/tag/v0.2.0".into(),
+            })
+        );
+        assert_eq!(parse_latest_release(body, "0.2.0").unwrap(), None);
+        assert_eq!(parse_latest_release(body, "v0.2.0").unwrap(), None);
+        assert_eq!(parse_latest_release(body, "0.10.0").unwrap(), None);
+        for tag in ["nightly", "v0.2.0-beta.1", "v1.2", "0.2.0.1"] {
+            let body = format!(
+                r#"{{"tag_name":"{tag}","html_url":"https://github.com/mistaquame/qSwitch/releases/tag/{tag}"}}"#
+            );
+            assert_eq!(
+                parse_latest_release(body.as_bytes(), "0.1.0").unwrap(),
+                None,
+                "{tag}"
+            );
+        }
+        assert!(
+            parse_latest_release(
+                br#"{"tag_name":"v1.0.0","html_url":"javascript:alert(1)"}"#,
+                "0.1.0"
+            )
+            .is_err()
+        );
+        assert!(parse_latest_release(b"not json", "0.1.0").is_err());
+    }
+
+    #[test]
+    fn league_level_metadata_is_parsed_without_echoing_payload() {
+        assert_eq!(
+            summoner_level(br#"{"userInfo":{"lol_account":{"summoner_level":472}}}"#).unwrap(),
+            472
+        );
+        for payload in [
+            &br#"{"userInfo":{"lol_account":{"summoner_level":0}}}"#[..],
+            &br#"{"userInfo":{"lol_account":{"summoner_level":"not-for-logging"}}}"#[..],
+            &br#"{"userInfo":null}"#[..],
+            &b"not json"[..],
+        ] {
+            let error = summoner_level(payload).unwrap_err();
+            assert!(!error.to_string().contains("not-for-logging"));
+        }
     }
 
     #[test]

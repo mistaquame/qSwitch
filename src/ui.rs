@@ -701,8 +701,9 @@ impl Focusable for TextInput {
 }
 
 use crate::{
+    particles,
     profiles::{Store, validate_name},
-    riot::{self, Operation, Product},
+    riot::{self, AvailableUpdate, Operation, Product},
 };
 
 #[derive(Clone)]
@@ -717,6 +718,8 @@ enum UiAction {
     Confirm,
     Cancel,
     Refresh,
+    OpenRelease,
+    DismissUpdate,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -751,6 +754,8 @@ enum ButtonKind {
     Outline,
     Danger,
     DangerOutline,
+    League,
+    Valorant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -776,6 +781,10 @@ struct AppHue {
 
 const LOGO_MARK: u32 = 0x4e7bfb;
 const ON_HUE: u32 = 0x000000;
+// Brightened League of Legends logo blue and VALORANT logo red.
+const LEAGUE_BLUE: u32 = 0x2ea5fa;
+const VALORANT_RED: u32 = 0xff4655;
+const BRAND_INK: u32 = 0x101014;
 
 const APP_HUES: [AppHue; 6] = [
     AppHue {
@@ -817,14 +826,14 @@ impl AppHue {
 }
 
 #[derive(Clone, Copy)]
-struct Theme {
+pub(crate) struct Theme {
     dark: bool,
     bg: u32,
     bg_raised: u32,
     bg_sunken: u32,
     ink: u32,
     ink_strong: u32,
-    accent: u32,
+    pub(crate) accent: u32,
     accent_ink: u32,
     invert_bg: u32,
     invert_fg: u32,
@@ -867,7 +876,7 @@ impl Theme {
         }
     }
 
-    fn from_window(window: &Window) -> Self {
+    pub(crate) fn from_window(window: &Window) -> Self {
         Self::from_appearance(matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -1132,10 +1141,13 @@ pub struct Switcher {
     store: Option<Store>,
     profiles: Vec<String>,
     avatars: HashMap<String, Arc<Path>>,
+    levels: HashMap<String, u32>,
+    particles: Option<Entity<particles::ParticleField>>,
     input: Entity<TextInput>,
     input_error: Option<String>,
     add_step: AddAccountStep,
     pending: Option<(Operation, String)>,
+    update: Option<AvailableUpdate>,
     busy: bool,
     status: String,
     error: bool,
@@ -1169,10 +1181,14 @@ impl Switcher {
             store,
             profiles: vec![],
             avatars: HashMap::new(),
+            levels: HashMap::new(),
+            particles: (particles::ENABLED && !cx.reduce_motion())
+                .then(|| cx.new(|_| particles::ParticleField::new())),
             input,
             input_error: None,
             add_step: AddAccountStep::Closed,
             pending: None,
+            update: None,
             busy: false,
             status,
             error,
@@ -1184,6 +1200,7 @@ impl Switcher {
         })
         .detach();
         view.run(None, cx);
+        view.check_for_update(cx);
         let entity = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             entity
@@ -1202,6 +1219,24 @@ impl Switcher {
         } else {
             true
         }
+    }
+
+    fn check_for_update(&self, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async { riot::check_for_update() });
+        cx.spawn(async move |entity, cx| match task.await {
+            Ok(Some(update)) => {
+                log::info!("update.available version={}", update.version);
+                let _ = entity.update(cx, |view, cx| {
+                    view.update = Some(update);
+                    cx.notify();
+                });
+            }
+            Ok(None) => log::debug!("update.check.current"),
+            Err(error) => log::debug!("update.check.failed error={error}"),
+        })
+        .detach();
     }
 
     fn window_control(
@@ -1331,6 +1366,7 @@ impl Switcher {
             let result = operation.map(|op| riot::execute(&store, op)).transpose();
             let list = store.list();
             let mut avatars = HashMap::new();
+            let mut levels = HashMap::new();
             if let Ok(names) = &list {
                 for name in names {
                     match store.avatar_path(name) {
@@ -1342,15 +1378,25 @@ impl Switcher {
                             log::warn!("avatar.cached.unavailable profile={name:?} error={error}")
                         }
                     }
+                    match store.league_level(name) {
+                        Ok(Some(level)) => {
+                            levels.insert(name.clone(), level);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("level.cached.unavailable profile={name:?} error={error}")
+                        }
+                    }
                 }
             }
-            (result, list, avatars)
+            (result, list, avatars, levels)
         });
         cx.spawn(async move |entity, cx| {
-            let (result, list, avatars) = task.await;
+            let (result, list, avatars, levels) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 view.busy = false;
                 view.avatars = avatars;
+                view.levels = levels;
                 if let Some(operation) = &completed_operation {
                     view.add_step = view.add_step.after_operation(operation, result.is_ok());
                 }
@@ -1403,6 +1449,8 @@ impl Switcher {
                 UiAction::Confirm => "confirm",
                 UiAction::Cancel => "cancel",
                 UiAction::Refresh => "refresh",
+                UiAction::OpenRelease => "open_release",
+                UiAction::DismissUpdate => "dismiss_update",
             },
             self.add_step,
             self.busy,
@@ -1512,6 +1560,27 @@ impl Switcher {
                 self.run(Some(Operation::Launch { name, product }), cx)
             }
             UiAction::Refresh if self.add_step == AddAccountStep::Closed => self.run(None, cx),
+            UiAction::OpenRelease => {
+                if let Some(update) = self.update.clone() {
+                    log::info!("update.open version={}", update.version);
+                    match riot::open_url(&update.url) {
+                        Ok(()) => {
+                            self.error = false;
+                            self.status =
+                                format!("Opened the release page for {}.", update.version);
+                        }
+                        Err(error) => {
+                            log::error!("update.open.failed error={error}");
+                            self.error = true;
+                            self.status = format!("Could not open the release page: {error}");
+                        }
+                    }
+                }
+            }
+            UiAction::DismissUpdate => {
+                self.update = None;
+                log::info!("update.dismissed");
+            }
             _ => {
                 log::debug!("ui.action.ignored reason=inapplicable_step");
                 return;
@@ -1571,8 +1640,27 @@ impl Switcher {
                 rgb(t.on_danger),
                 rgb(t.danger),
             ),
+            ButtonKind::League => (
+                rgb(LEAGUE_BLUE),
+                rgb(BRAND_INK),
+                rgb(LEAGUE_BLUE),
+                rgb(LEAGUE_BLUE),
+                rgb(BRAND_INK),
+                rgb(LEAGUE_BLUE),
+            ),
+            ButtonKind::Valorant => (
+                rgb(VALORANT_RED),
+                rgb(BRAND_INK),
+                rgb(VALORANT_RED),
+                rgb(VALORANT_RED),
+                rgb(BRAND_INK),
+                rgb(VALORANT_RED),
+            ),
         };
-        let opacity_hover = matches!(kind, ButtonKind::Primary | ButtonKind::Danger);
+        let opacity_hover = matches!(
+            kind,
+            ButtonKind::Primary | ButtonKind::Danger | ButtonKind::League | ButtonKind::Valorant
+        );
         let key_action = action.clone();
         let accessible_label = match &action {
             UiAction::Launch(name, product) => format!("Launch {} as {name}", product.label()),
@@ -1735,10 +1823,36 @@ impl Switcher {
                 .into_any_element(),
             None => placeholder(),
         };
+        let level = self.levels.get(name).copied();
+        let accessible_label = match level {
+            Some(level) => format!("{name}. League level {level}"),
+            None => name.to_owned(),
+        };
+        let name_column = div()
+            .flex_1()
+            .min_w(px(140.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(font_display())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(26.))
+                    .line_height(px(30.))
+                    .text_color(rgb(t.ink))
+                    .truncate()
+                    .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
+                    .child(name.to_owned()),
+            );
+        let name_column = match level {
+            Some(level) => name_column.child(hud_label(format!("LEAGUE LVL {level}"), t.muted())),
+            None => name_column,
+        };
         div()
             .id(("profile", index))
             .role(gpui::Role::ListItem)
-            .aria_label(name.to_owned())
+            .aria_label(accessible_label)
             .group(group.clone())
             .relative()
             .flex()
@@ -1785,26 +1899,7 @@ impl Switcher {
                     .overflow_hidden()
                     .child(avatar),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(140.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_family(font_display())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_size(px(26.))
-                            .line_height(px(30.))
-                            .text_color(rgb(t.ink))
-                            .truncate()
-                            .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
-                            .child(name.to_owned()),
-                    )
-                    .child(hud_label("SAVED RIOT SESSION · LOCAL ONLY", t.faint())),
-            )
+            .child(name_column)
             .child(
                 div()
                     .flex()
@@ -1816,7 +1911,7 @@ impl Switcher {
                         ("league", index),
                         "LAUNCH LEAGUE",
                         Some(Icon::Play),
-                        ButtonKind::Primary,
+                        ButtonKind::League,
                         UiAction::Launch(name.to_owned(), Product::League),
                         available,
                         None,
@@ -1827,7 +1922,7 @@ impl Switcher {
                         ("valorant", index),
                         "LAUNCH VALORANT",
                         Some(Icon::Play),
-                        ButtonKind::Outline,
+                        ButtonKind::Valorant,
                         UiAction::Launch(name.to_owned(), Product::Valorant),
                         available,
                         None,
@@ -1914,6 +2009,83 @@ impl Switcher {
             }
         }
         list.into_any_element()
+    }
+
+    fn update_banner(
+        &self,
+        update: &AvailableUpdate,
+        enabled: bool,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id("update-banner")
+            .role(gpui::Role::Banner)
+            .aria_label(format!("Update available: {}", update.version))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .px(px(40.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(t.line())
+            .bg(rgb(t.bg_sunken))
+            .child(div().size(px(8.)).flex_shrink_0().bg(rgb(t.accent_ink)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(hud_label(
+                        format!("UPDATE AVAILABLE · {}", update.version),
+                        rgb(t.accent_ink),
+                    ))
+                    .child(
+                        div()
+                            .font_family(font_body())
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .text_color(t.muted())
+                            .child(format!(
+                                "A newer qSwitch release is available. You are running v{}.",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(self.button(
+                        "update-open",
+                        "OPEN RELEASE",
+                        Some(Icon::ArrowRight),
+                        ButtonKind::Primary,
+                        UiAction::OpenRelease,
+                        enabled,
+                        None,
+                        t,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "update-later",
+                        "LATER",
+                        None,
+                        ButtonKind::Outline,
+                        UiAction::DismissUpdate,
+                        enabled,
+                        None,
+                        t,
+                        cx,
+                    )),
+            )
+            .into_any_element()
     }
 
     fn status_bar(&self, t: Theme) -> gpui::AnyElement {
@@ -2244,6 +2416,12 @@ impl Render for Switcher {
             && self.pending.is_none()
             && self.add_step == AddAccountStep::Closed
             && self.store.is_some();
+        let update_actions =
+            !self.busy && self.pending.is_none() && self.add_step == AddAccountStep::Closed;
+        let update_banner = self
+            .update
+            .as_ref()
+            .map(|update| self.update_banner(update, update_actions, t, cx));
         let frame = div()
             .id("frame")
             .relative()
@@ -2254,7 +2432,6 @@ impl Render for Switcher {
             .flex_col()
             .border_x_1()
             .border_color(t.line())
-            .bg(rgb(t.bg))
             .child(corner_tick(true, t.line_strong()))
             .child(corner_tick(false, t.line_strong()))
             .child(
@@ -2277,10 +2454,15 @@ impl Render for Switcher {
                             .child(hud_label("PROFILES", t.muted())),
                     )
                     .child(hud_label(
-                        format!("{:02} SAVED · LOCAL ONLY", self.profiles.len()),
+                        format!(
+                            "{:02} SAVED · v{}",
+                            self.profiles.len(),
+                            env!("CARGO_PKG_VERSION")
+                        ),
                         t.faint(),
                     )),
             )
+            .when_some(update_banner, |frame, banner| frame.child(banner))
             .child(
                 div()
                     .px(px(40.))
@@ -2368,6 +2550,9 @@ impl Render for Switcher {
             .min_h_0()
             .flex()
             .justify_center()
+            .when_some(self.particles.clone(), |main, particles| {
+                main.child(particles)
+            })
             .child(frame);
         if let Some(dialog) = self.dialog_panel(t, cx) {
             main = main.child(
@@ -2406,6 +2591,18 @@ impl Render for Switcher {
             .on_action(cx.listener(|view, _: &CancelDialog, window, cx| {
                 if view.pending.is_some() || view.add_step != AddAccountStep::Closed {
                     view.act(UiAction::Cancel, window, cx);
+                }
+            }))
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, _window, cx| {
+                    if let Some(particles) = &view.particles {
+                        particles.update(cx, |field, _| field.set_mouse(Some(event.position)));
+                    }
+                }),
+            )
+            .on_mouse_exit(cx.listener(|view, _: &gpui::MouseExitEvent, _window, cx| {
+                if let Some(particles) = &view.particles {
+                    particles.update(cx, |field, _| field.set_mouse(None));
                 }
             }))
             .size_full()

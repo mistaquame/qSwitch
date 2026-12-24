@@ -374,6 +374,57 @@ impl Store {
             Ok(None)
         }
     }
+
+    fn levels_root(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("Levels"))
+    }
+
+    fn league_level_path(&self, name: &str) -> io::Result<PathBuf> {
+        let name = validate_name(name)?;
+        Ok(self.levels_root()?.join(format!("{name}.league")))
+    }
+
+    pub fn league_level(&self, name: &str) -> io::Result<Option<u32>> {
+        let path = self.league_level_path(name)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 16 {
+            return Err(invalid("Invalid cached League level."));
+        }
+        let level = fs::read_to_string(&path)?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|level| *level > 0)
+            .ok_or_else(|| invalid("Invalid cached League level."))?;
+        Ok(Some(level))
+    }
+
+    pub fn set_league_level(&self, name: &str, level: u32) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Cannot attach a level to a missing profile."))?;
+        if level == 0 {
+            return Err(invalid("Invalid League level."));
+        }
+        let path = self.league_level_path(&name)?;
+        write_atomic(&path, level.to_string().as_bytes())
+    }
+
+    pub fn clear_levels(&self, name: &str) -> io::Result<()> {
+        let path = self.league_level_path(name)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
     pub fn list(&self) -> io::Result<Vec<String>> {
         if !self.root.try_exists()? {
             return Ok(vec![]);
@@ -421,7 +472,14 @@ impl Store {
                 "Profile already exists; confirm before overwriting.",
             ));
         }
-        replace_tree(&self.active, &self.root.join(existing.unwrap_or(name)))
+        let overwritten = existing.clone();
+        replace_tree(&self.active, &self.root.join(existing.unwrap_or(name)))?;
+        if let Some(canonical) = overwritten
+            && let Err(error) = self.clear_levels(&canonical)
+        {
+            log::warn!("level.delete.failed profile={canonical:?} error={error}");
+        }
+        Ok(())
     }
     pub fn swap_in(&self, name: &str) -> io::Result<()> {
         replace_tree(&self.profile(name)?, &self.active)
@@ -438,6 +496,9 @@ impl Store {
         remove_tree(&path)?;
         if let Err(error) = self.clear_avatar(canonical_name) {
             log::warn!("avatar.delete.failed profile={name:?} error={error}");
+        }
+        if let Err(error) = self.clear_levels(canonical_name) {
+            log::warn!("level.delete.failed profile={name:?} error={error}");
         }
         Ok(())
     }
@@ -515,6 +576,42 @@ mod tests {
         fs::write(store.avatar_root().unwrap().join("Main.icon"), "../../Data").unwrap();
         assert!(store.avatar_path("Main").is_err());
         assert!(store.active.join("nested/session").is_file());
+    }
+
+    #[test]
+    fn league_levels_follow_profile_lifecycle_and_reject_bad_data() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        store.save("Other", false).unwrap();
+        assert_eq!(store.league_level("Main").unwrap(), None);
+        store.set_league_level("MAIN", 472).unwrap();
+        store.set_league_level("Other", 12).unwrap();
+        assert_eq!(store.league_level("main").unwrap(), Some(472));
+        assert!(store.set_league_level("Main", 0).is_err());
+        assert!(store.set_league_level("Missing", 1).is_err());
+        store.swap_in("Main").unwrap();
+        assert!(!store.active.join("Main.league").exists());
+        assert!(!store.active.join("Levels").exists());
+
+        store.save("MAIN", true).unwrap();
+        assert_eq!(store.league_level("Main").unwrap(), None);
+        assert_eq!(store.league_level("Other").unwrap(), Some(12));
+
+        store.set_league_level("Main", 500).unwrap();
+        store.delete("main").unwrap();
+        assert_eq!(store.league_level("Main").unwrap(), None);
+        assert_eq!(store.league_level("Other").unwrap(), Some(12));
+
+        fs::write(store.league_level_path("Other").unwrap(), "0").unwrap();
+        assert!(store.league_level("Other").is_err());
+        fs::write(store.league_level_path("Other").unwrap(), "not-a-level").unwrap();
+        assert!(store.league_level("Other").is_err());
+        fs::write(
+            store.league_level_path("Other").unwrap(),
+            "12345678901234567",
+        )
+        .unwrap();
+        assert!(store.league_level("Other").is_err());
     }
     fn setup() -> (tempfile::TempDir, Store) {
         let temp = tempfile::tempdir().unwrap();

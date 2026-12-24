@@ -44,6 +44,15 @@ icon ID is sent to the public image CDN. The temporary local API password is
 used only on loopback; redirects and proxy forwarding are disabled, and neither
 that password nor the local metadata response is logged or saved.
 
+qSwitch also shows a profile's League summoner level once League has been
+launched under that profile. While League is running, qSwitch reads
+`summoner_level` from the local Riot Client session and saves the latest value
+as a plain number under `qSwitch/Levels` when the game closes and the profile is
+backed up. Profiles that have never started League show no level; overwriting a
+profile clears its saved level. Valorant levels are not tracked yet. Only the
+numeric level is stored; the session response and tokens are never logged or
+saved.
+
 Launching closes Riot processes, swaps the selected session in, and tracks the
 game until it exits. Keep qSwitch open until its backup finishes. The app blocks
 normal window closure during operations; forced termination, Windows shutdown,
@@ -56,6 +65,17 @@ The Close control uses the same operation/backup guard as normal Windows closure
 Dialogs can be dismissed with Escape or Cancel; scrim clicks cancel as well. The
 account-name field shows validation errors inline, and confirmation buttons name
 the action they perform.
+
+A subtle particle field drifts behind the content and gently reacts to the mouse
+cursor. It is capped at 30 FPS, pauses while the window is minimized or inactive,
+and is skipped when Windows reduced motion is enabled. Set
+`particles::ENABLED = false` in `src/particles.rs` to remove it entirely.
+
+The top-right profile caption shows the app version (`03 SAVED · v0.1.1`). At
+startup qSwitch checks the public GitHub Releases API for the latest release. If
+a newer version exists, an update banner offers **Open release** (opens the
+release page in the default browser) or **Later**. The check sends no profile or
+session data, and failures or offline starts are ignored silently.
 
 Profiles are stored in the user's Windows Roaming AppData under
 `qSwitch/Profiles`. They contain live session credentials: keep this folder
@@ -78,7 +98,9 @@ game launches require the explicit manual verification in AGENTS.md.
 
 `.github/workflows/ci.yml` runs the same checks on a Windows runner for pushes,
 pull requests and `v*` tags. Pushing a `v*` tag also builds the release executable
-and creates or updates the GitHub Release with `qswitch.exe` attached.
+and creates or updates the GitHub Release with `qswitch.exe` attached. Bump the
+version in `Cargo.toml` first and push the matching tag (for example `0.1.2` and
+`v0.1.2`) so the in-app update check compares versions correctly.
 The UI follows DESIGN.md and bundles Archivo, Inter, Instrument Serif and Geist
 Mono in `assets/fonts` (SIL Open Font License 1.1; see
 `LICENSES/FONTS-OFL-1.1.txt`). If font registration fails at startup, the app

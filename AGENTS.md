@@ -52,12 +52,14 @@ All operations below start by closing the Riot processes in the table and **wait
    - Kill Riot processes and wait.
    - Replace active `Data` with the profile folder's contents (delete active `Data`, copy profile → active). If the swap fails, stop and report — never launch with the wrong session.
    - Spawn `RiotClientServices.exe` with the product's launch arguments.
-   - Wait for the game process (`LeagueClient` or `VALORANT-Win64-Shipping`) to appear, then wait for it to exit. Time out with a clear error if the game never starts.
+   - Wait for the game process (`LeagueClient` or `VALORANT-Win64-Shipping`) to appear, then track it until exit. Time out with a clear error if the game never starts.
+   - While the game runs, capture the League icon from Riot Client's loopback session API. For League launches only, also poll the account's `summoner_level` there (capture takes priority after game exit, before Riot Client disappears). Do not record levels for games that never started.
 
 4. **Backup on game exit**
    - After the tracked game process exits, wait ~2s for Riot to flush its session files, then copy active `Data` → `Profiles\<name>` (overwriting the old backup).
    - Then kill the remaining Riot processes (reference does this as cleanup).
    - Only back up into the profile that was launched. A failed backup must be shown to the user, not swallowed.
+   - After a successful backup, save the latest captured League icon and (for League launches) the latest captured League level as numeric metadata under `qSwitch\Avatars` and `qSwitch\Levels`. Deleting a profile clears both; overwriting a profile clears the old level because the new session has not started League.
    - If qSwitch is closed while a game is still running, backup cannot happen; warn on quit or keep the app alive until backup completes.
 
 5. **Delete profile**
@@ -66,7 +68,7 @@ All operations below start by closing the Riot processes in the table and **wait
 ### Safety and data rules
 
 - **Profile names become folder names.** Trim whitespace; reject empty names, `.`/`..`, control characters, any of `<>:"/\|?*`, trailing dots/spaces, and Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Compare names case-insensitively. Reject rather than silently sanitize, so the user can see what will be stored.
-- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures.
+- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures. Cached avatars and `Levels/` metadata live outside `Profiles/` and must contain only image/numeric metadata, never credentials or raw API responses.
 - Don't delete the active `Data` folder unless it is immediately replaced from a valid saved profile, or the user confirmed "Prepare for new account".
 - Avoid destroying a good profile backup with a half-finished copy: copy into a temp directory next to the target and swap/replace only on success. If replacing fails, leave the previous backup intact.
 - Long-running work (process waits, recursive copies, polling for game exit) runs off the GPUI UI thread; disable the action buttons while busy so two operations can't interleave.
@@ -79,6 +81,7 @@ All operations below start by closing the Riot processes in the table and **wait
 | `src/riot.rs` | All Windows side effects: registry lookup of `RiotClientServices.exe`, process kill/wait, recursive folder copy/delete, spawn Riot Client, launch-arg constants |
 | `src/profiles.rs` | Profile store (`list`, `save`, `overwrite`, `delete`, `swap_in`, `backup`), name validation, paths; takes explicit paths/roots so it is testable without touching real Riot data |
 | `src/ui.rs` | GPUI state/view: `Theme`, bundled font registration, stroke icons, title strip, profile list, dialogs, add/prepare/delete actions, busy + status/error display |
+| `src/particles.rs` | Optional interactive canvas particle background, its config/master switch (`ENABLED`), 30 FPS timer loop and mouse repulsion |
 | `assets/fonts/` | Bundled static fonts (Archivo, Inter, Instrument Serif Italic, Geist Mono); SIL OFL 1.1, see `LICENSES/FONTS-OFL-1.1.txt` |
 | `LICENSES/` | Third-party license texts (GPUI Apache-2.0, bundled fonts OFL 1.1) |
 | `Cargo.toml` | `gpui` (pin the 0.3.x minor), `winreg` for the registry lookup, `windows-sys` (or `windows`) for process control |
@@ -93,6 +96,8 @@ Keep the module split small; don't add a state framework, plugin layer or config
 - Use explicit arguments with `Command`; never build shell command strings. Prefer Win32 APIs / `winreg` over parsing `tasklist`/`reg query` output.
 - Keep UI simple: profile list with League/Valorant launch, buttons for Add current profile / Prepare for new account / Delete, one status line for progress and errors. Disable destructive or launch buttons while an operation is running. Dialogs confirm destructive actions with action-specific button labels, support Escape/Cancel/scrim-click dismissal, and show account-name validation errors inline; focus ring styling must not shift layout. Keep `Theme`/`APP_HUES` in `src/ui.rs` as the single source for semantic colors instead of adding inline hexes.
 - Fonts are embedded with `include_bytes!` from `assets/fonts/` and registered through `cx.text_system().add_fonts` in `ui::open`; if registration fails, the font helpers fall back to Segoe UI / Georgia / Consolas. Don't put session data, profile fixtures or Riot assets under `assets/`.
+- At startup qSwitch queries the public GitHub Releases API (`api.github.com/repos/mistaquame/qSwitch/releases/latest`) off the UI thread and, when a newer `vX.Y.Z` release exists, shows a dismissible update banner. **OPEN RELEASE** opens the validated GitHub release URL via `ShellExecuteW`; **LATER** dismisses it. The repo must stay public for unauthenticated checks to work, and release tags must match the version in `Cargo.toml`. Never send profile or session data in the check.
+- The particle background in `src/particles.rs` is an `Entity<ParticleField>` mounted behind the transparent `frame` inside `main`. It only notifies its own entity at ~30 FPS, pauses when inactive/minimized, is skipped under reduced motion, and is disabled by `particles::ENABLED = false` (no entity, no frames). Keep mouse handlers off the particle layer so clicks, focus and typing are unaffected.
 
 ## Build and check
 
