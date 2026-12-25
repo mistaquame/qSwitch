@@ -52,7 +52,15 @@ const VALORANT_ARGS: &[&str] = &[
 ];
 
 const RIOT_AVATAR_SESSION: &str = "/player-session-lifecycle/v1/session";
+const RIOT_DISPLAY_NAME: &str = "/player-account/aliases/v1/display-name";
 const LEAGUE_RANKED_STATS: &str = "/lol-ranked/v1/current-ranked-stats";
+const LEAGUE_GAMEFLOW_PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
+const LEAGUE_CURRENT_SUMMONER: &str = "/lol-summoner/v1/current-summoner";
+const LEAGUE_LOBBY_CONFIG_READY: &str = "/lol-lobby/v2/eligibility/initial-configuration-complete";
+const LEAGUE_LOBBY: &str = "/lol-lobby/v2/lobby";
+const LEAGUE_LOBBY_POSITION_PREFERENCES: &str =
+    "/lol-lobby/v2/lobby/members/localMember/position-preferences";
+const LEAGUE_LOBBY_SEARCH: &str = "/lol-lobby/v2/lobby/matchmaking/search";
 const ICON_HOST: &str = "ddragon.leagueoflegends.com";
 const UPDATE_HOST: &str = "api.github.com";
 const UPDATE_PATH: &str = "/repos/mistaquame/qSwitch/releases/latest";
@@ -92,6 +100,40 @@ fn http_get(
     local_password: Option<&str>,
     limit: usize,
 ) -> io::Result<Vec<u8>> {
+    http_request("GET", host, port, path, None, local_password, limit)
+}
+
+fn http_post(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Option<&[u8]>,
+    local_password: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    http_request("POST", host, port, path, body, local_password, limit)
+}
+
+fn http_put(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Option<&[u8]>,
+    local_password: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    http_request("PUT", host, port, path, body, local_password, limit)
+}
+
+fn http_request(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Option<&[u8]>,
+    local_password: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     if local_password.is_some() && host != "127.0.0.1" {
         return Err(io::Error::other(
             "Local API credentials must stay on loopback.",
@@ -106,8 +148,12 @@ fn http_get(
     };
     let agent = wide("qSwitch/0.1");
     let host = wide(host);
-    let verb = wide("GET");
+    let verb = wide(method);
     let path = wide(path);
+    let headers = wide("Content-Type: application/json\r\n");
+    let headers = body.map_or((std::ptr::null(), 0), |_| {
+        (headers.as_ptr(), (headers.len() - 1) as u32)
+    });
     unsafe {
         // Separate direct sessions; no proxy, cookies, or credential-bearing redirects.
         let session = HttpHandle::new(WinHttpOpen(
@@ -171,11 +217,11 @@ fn http_get(
         }
         check(WinHttpSendRequest(
             request.0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            0,
+            headers.0,
+            headers.1,
+            body.map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast()),
+            body.map_or(0, |bytes| bytes.len() as u32),
+            body.map_or(0, |bytes| bytes.len() as u32),
             0,
         ))?;
         check(WinHttpReceiveResponse(request.0, std::ptr::null_mut()))?;
@@ -189,7 +235,7 @@ fn http_get(
             &mut size,
             std::ptr::null_mut(),
         ))?;
-        if status != 200 {
+        if !(200..300).contains(&status) {
             return Err(io::Error::other(format!(
                 "HTTP request returned HTTP {status}."
             )));
@@ -293,7 +339,69 @@ fn read_lockfile(path: &Path) -> io::Result<LocalApi> {
     parse_local_api(&text)
 }
 
-fn current_session() -> io::Result<Vec<u8>> {
+fn account_name(bytes: &[u8]) -> io::Result<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("Invalid Riot account metadata."))?;
+    let text = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let game_name = text("/userInfo/acct/game_name");
+    let tag_line = text("/userInfo/acct/tag_line");
+    let name = match (game_name, tag_line) {
+        (Some(game), Some(tag)) => Some(format!("{game}#{tag}")),
+        (Some(game), None) => Some(game),
+        _ => text("/userInfo/preferred_username")
+            .or_else(|| text("/userInfo/lol_account/summoner_name")),
+    };
+    let name = name.ok_or_else(|| io::Error::other("Riot account name is not available."))?;
+    crate::profiles::validate_name(&name)
+        .map_err(|_| io::Error::other("Riot account name cannot be used as a profile name."))
+}
+
+fn display_name(bytes: &[u8]) -> io::Result<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("Invalid Riot display name metadata."))?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let name = match (text("gameName"), text("tagLine")) {
+        (Some(game), Some(tag)) => format!("{game}#{tag}"),
+        _ => return Err(io::Error::other("Riot display name is not available.")),
+    };
+    crate::profiles::validate_name(&name)
+        .map_err(|_| io::Error::other("Riot display name cannot be used as a profile name."))
+}
+
+pub fn current_account_name() -> io::Result<String> {
+    // Read only the Riot ID; never persist or log the response or credentials.
+    let session = current_session()?;
+    let from_session = account_name(&session);
+    if let Ok(name) = &from_session
+        && name.contains('#')
+    {
+        return Ok(name.clone());
+    }
+    let display = riot_local_get(RIOT_DISPLAY_NAME, 16 * 1024)
+        .ok()
+        .and_then(|bytes| display_name(&bytes).ok());
+    match (display, from_session) {
+        (Some(name), _) => Ok(name),
+        (None, Ok(name)) => Ok(name),
+        (None, Err(error)) => Err(error),
+    }
+}
+
+fn riot_local_get(path: &str, limit: usize) -> io::Result<Vec<u8>> {
     let lockfile =
         known_folder(&FOLDERID_LocalAppData)?.join("Riot Games/Riot Client/Config/lockfile");
     let api = read_lockfile(&lockfile).map_err(|e| {
@@ -308,13 +416,11 @@ fn current_session() -> io::Result<Vec<u8>> {
     {
         return Err(io::Error::other("Riot Client is not running."));
     }
-    http_get(
-        "127.0.0.1",
-        api.port,
-        RIOT_AVATAR_SESSION,
-        Some(&api.password),
-        512 * 1024,
-    )
+    http_get("127.0.0.1", api.port, path, Some(&api.password), limit)
+}
+
+fn current_session() -> io::Result<Vec<u8>> {
+    riot_local_get(RIOT_AVATAR_SESSION, 512 * 1024)
 }
 
 fn current_icon() -> io::Result<u32> {
@@ -380,7 +486,7 @@ fn ranked_rank(bytes: &[u8]) -> io::Result<Option<String>> {
     Ok(Some(format!("{tier}{division}")))
 }
 
-fn current_league_rank() -> io::Result<Option<String>> {
+fn league_api() -> io::Result<LocalApi> {
     let running = processes(&["LeagueClient", "LeagueClientUx"])?;
     let (pid, _) = running
         .first()
@@ -396,6 +502,40 @@ fn current_league_rank() -> io::Result<Option<String>> {
     if !running.iter().any(|(pid, _)| *pid == api.pid) {
         return Err(io::Error::other("League Client API PID mismatch."));
     }
+    Ok(api)
+}
+
+fn league_get(path: &str, limit: usize) -> io::Result<Vec<u8>> {
+    let api = league_api()?;
+    http_get("127.0.0.1", api.port, path, Some(&api.password), limit)
+}
+
+fn league_post(path: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    let api = league_api()?;
+    http_post(
+        "127.0.0.1",
+        api.port,
+        path,
+        body,
+        Some(&api.password),
+        64 * 1024,
+    )
+}
+
+fn league_put(path: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    let api = league_api()?;
+    http_put(
+        "127.0.0.1",
+        api.port,
+        path,
+        body,
+        Some(&api.password),
+        64 * 1024,
+    )
+}
+
+fn current_league_rank() -> io::Result<Option<String>> {
+    let api = league_api()?;
     let bytes = http_get(
         "127.0.0.1",
         api.port,
@@ -405,6 +545,287 @@ fn current_league_rank() -> io::Result<Option<String>> {
     )?;
     // Read only the rank; never persist or log the response or credentials.
     ranked_rank(&bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeagueQueue {
+    SoloDuo,
+    Flex,
+    Aram,
+    Arena,
+}
+
+impl LeagueQueue {
+    pub const ALL: [Self; 4] = [Self::SoloDuo, Self::Flex, Self::Aram, Self::Arena];
+
+    pub fn id(self) -> u32 {
+        match self {
+            Self::SoloDuo => 420,
+            Self::Flex => 440,
+            Self::Aram => 450,
+            Self::Arena => 1700,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoloDuo => "SOLO/DUO",
+            Self::Flex => "FLEX",
+            Self::Aram => "ARAM",
+            Self::Arena => "ARENA",
+        }
+    }
+
+    fn uses_roles(self) -> bool {
+        matches!(self, Self::SoloDuo | Self::Flex)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeagueRole {
+    Top,
+    Jungle,
+    Mid,
+    Bottom,
+    Support,
+    Fill,
+}
+
+impl LeagueRole {
+    pub const ALL: [Self; 6] = [
+        Self::Top,
+        Self::Jungle,
+        Self::Mid,
+        Self::Bottom,
+        Self::Support,
+        Self::Fill,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "TOP",
+            Self::Jungle => "JUNGLE",
+            Self::Mid => "MID",
+            Self::Bottom => "BOT",
+            Self::Support => "SUPPORT",
+            Self::Fill => "FILL",
+        }
+    }
+
+    fn api(self) -> &'static str {
+        match self {
+            Self::Top => "TOP",
+            Self::Jungle => "JUNGLE",
+            Self::Mid => "MIDDLE",
+            Self::Bottom => "BOTTOM",
+            Self::Support => "UTILITY",
+            Self::Fill => "FILL",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeagueRoles {
+    pub first: LeagueRole,
+    pub second: LeagueRole,
+}
+
+impl Default for LeagueRoles {
+    fn default() -> Self {
+        Self {
+            first: LeagueRole::Top,
+            second: LeagueRole::Jungle,
+        }
+    }
+}
+
+impl LeagueRoles {
+    pub fn select(&mut self, first_slot: bool, role: LeagueRole) {
+        if first_slot {
+            if self.second == role {
+                self.second = self.first;
+            }
+            self.first = role;
+        } else {
+            if self.first == role {
+                self.first = self.second;
+            }
+            self.second = role;
+        }
+    }
+}
+
+fn queue_lobby_body(queue: LeagueQueue) -> String {
+    serde_json::json!({ "queueId": queue.id() }).to_string()
+}
+
+fn role_preferences_body(roles: LeagueRoles) -> String {
+    serde_json::json!({
+        "firstPreference": roles.first.api(),
+        "secondPreference": roles.second.api(),
+    })
+    .to_string()
+}
+
+fn gameflow_phase(bytes: &[u8]) -> io::Result<String> {
+    serde_json::from_slice(bytes).map_err(|_| io::Error::other("Invalid League gameflow phase."))
+}
+
+fn json_true(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<bool>(bytes).unwrap_or(false)
+}
+
+fn lobby_started_message(queue: LeagueQueue, start_queue: bool) -> String {
+    if start_queue {
+        format!(
+            "Entered the {} lobby and started matchmaking.",
+            queue.label()
+        )
+    } else {
+        format!(
+            "Entered the {} lobby. Matchmaking was not started.",
+            queue.label()
+        )
+    }
+}
+
+fn enter_league_lobby(
+    queue: LeagueQueue,
+    roles: LeagueRoles,
+    start_queue: bool,
+    stop: &AtomicBool,
+) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let body = queue_lobby_body(queue);
+    let roles_body = role_preferences_body(roles);
+    let mut lobby_ready = false;
+    let mut roles_ready = !queue.uses_roles();
+    let mut last_error = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if processes(&["LeagueClient"])?.is_empty() {
+            return Err(io::Error::other(
+                "League Client closed before the lobby could start.",
+            ));
+        }
+        // Gameflow can report "None" before login finishes; current-summoner confirms the account is in.
+        if let Ok(bytes) = league_get(LEAGUE_GAMEFLOW_PHASE, 1024)
+            && let Ok(phase) = gameflow_phase(&bytes)
+            && league_get(LEAGUE_CURRENT_SUMMONER, 16 * 1024).is_ok()
+        {
+            match phase.as_str() {
+                "None" | "Lobby" => {
+                    let lobby_unlocked = league_get(LEAGUE_LOBBY_CONFIG_READY, 64)
+                        .ok()
+                        .is_some_and(|bytes| json_true(&bytes));
+                    if !lobby_ready && lobby_unlocked {
+                        match league_post(LEAGUE_LOBBY, Some(body.as_bytes())) {
+                            Ok(_) => {
+                                log::debug!("game.queue.lobby_created queue={}", queue.id());
+                                lobby_ready = true;
+                                last_error = None;
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "game.queue.retry stage=lobby queue={} error={error}",
+                                    queue.id()
+                                );
+                                last_error = Some(format!(
+                                    "League rejected the {} lobby: {error}",
+                                    queue.label()
+                                ));
+                            }
+                        }
+                    }
+                    if lobby_ready && !roles_ready {
+                        match league_put(
+                            LEAGUE_LOBBY_POSITION_PREFERENCES,
+                            Some(roles_body.as_bytes()),
+                        ) {
+                            Ok(_) => {
+                                log::debug!(
+                                    "game.queue.roles_set queue={} first={} second={}",
+                                    queue.id(),
+                                    roles.first.api(),
+                                    roles.second.api()
+                                );
+                                roles_ready = true;
+                                last_error = None;
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "game.queue.retry stage=roles queue={} error={error}",
+                                    queue.id()
+                                );
+                                last_error = Some(format!(
+                                    "the {} lobby opened, but roles could not be set: {error}",
+                                    queue.label()
+                                ));
+                                if let Ok(bytes) = league_get(LEAGUE_GAMEFLOW_PHASE, 1024)
+                                    && let Ok(phase) = gameflow_phase(&bytes)
+                                    && phase == "None"
+                                {
+                                    lobby_ready = false;
+                                }
+                            }
+                        }
+                    }
+                    if lobby_ready && roles_ready && !start_queue {
+                        log::debug!("game.queue.lobby_only queue={}", queue.id());
+                        return Ok(lobby_started_message(queue, false));
+                    }
+                    if lobby_ready && roles_ready {
+                        match league_post(LEAGUE_LOBBY_SEARCH, None) {
+                            Ok(_) => {
+                                log::debug!("game.queue.search_started queue={}", queue.id());
+                                return Ok(lobby_started_message(queue, true));
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "game.queue.retry stage=search queue={} error={error}",
+                                    queue.id()
+                                );
+                                last_error = Some(format!(
+                                    "the {} lobby opened, but matchmaking could not start: {error}",
+                                    queue.label()
+                                ));
+                                // The lobby can disappear while the client is still settling; rebuild it.
+                                if let Ok(bytes) = league_get(LEAGUE_GAMEFLOW_PHASE, 1024)
+                                    && let Ok(phase) = gameflow_phase(&bytes)
+                                    && phase == "None"
+                                {
+                                    lobby_ready = false;
+                                    roles_ready = !queue.uses_roles();
+                                }
+                            }
+                        }
+                    }
+                }
+                "Matchmaking" | "ReadyCheck" | "ChampSelect" | "InProgress" | "Reconnect"
+                | "WaitingForStats" | "PreEndOfGame" | "EndOfGame" | "TerminatedInError" => {
+                    return Ok(format!(
+                        "League is already in {phase}; the {} queue was not started.",
+                        queue.label()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                last_error.unwrap_or_else(|| {
+                    format!(
+                        "League did not become ready for the {} lobby within 2 minutes.",
+                        queue.label()
+                    )
+                }),
+            ));
+        }
+        thread::sleep(Duration::from_millis(1000));
+    }
 }
 
 fn version_parts(text: &str) -> Option<(u64, u64, u64)> {
@@ -570,6 +991,19 @@ impl Product {
         match self {
             Self::League => "League",
             Self::Valorant => "Valorant",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::League => "league",
+            Self::Valorant => "valorant",
+        }
+    }
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "league" => Some(Self::League),
+            "valorant" => Some(Self::Valorant),
+            _ => None,
         }
     }
 }
@@ -822,10 +1256,278 @@ fn spawn_client(path: PathBuf, args: &[&str]) -> io::Result<()> {
 
 #[derive(Clone)]
 pub enum Operation {
-    Save { name: String, overwrite: bool },
+    Save {
+        name: String,
+        note: String,
+        overwrite: bool,
+    },
     Prepare,
-    Launch { name: String, product: Product },
+    Launch {
+        name: String,
+        product: Product,
+        queue: Option<LeagueQueue>,
+        roles: LeagueRoles,
+        start_queue: bool,
+    },
+    Resume {
+        name: String,
+        product: Product,
+    },
+    SetNote {
+        name: String,
+        note: String,
+    },
     Delete(String),
+}
+
+fn clear_active_launch(store: &Store) {
+    if let Err(error) = store.clear_active_launch() {
+        log::warn!("active_launch.clear.failed error={error}");
+    }
+}
+
+pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
+    let marker = match store.active_launch() {
+        Ok(marker) => marker,
+        Err(error) => {
+            log::warn!("launch.resume.marker.invalid error={error}");
+            clear_active_launch(store);
+            return (
+                None,
+                Some("An unfinished launch marker was unreadable and was cleared.".into()),
+            );
+        }
+    };
+    let running = |product: Product| {
+        processes(&[product.process()])
+            .map(|found| !found.is_empty())
+            .unwrap_or(false)
+    };
+    if let Some((key, name)) = marker {
+        let Some(product) = Product::from_key(&key) else {
+            clear_active_launch(store);
+            return (
+                None,
+                Some("An unfinished launch marker was invalid and was cleared.".into()),
+            );
+        };
+        let product_running = running(product);
+        let profile_exists = store.profile(&name).is_ok();
+        if product_running && profile_exists {
+            log::info!(
+                "launch.resume.detected profile={name:?} product={}",
+                product.label()
+            );
+            return (Some(Operation::Resume { name, product }), None);
+        }
+        clear_active_launch(store);
+        let warning = if product_running {
+            format!(
+                "{} is still running, but its saved profile is missing, so tracking could not resume.",
+                product.label()
+            )
+        } else {
+            format!(
+                "qSwitch was closed while {} ran under {name}. The game is no longer running, so that session was not backed up.",
+                product.label()
+            )
+        };
+        log::warn!(
+            "launch.resume.unavailable profile={name:?} product={} running={product_running}",
+            product.label()
+        );
+        return (None, Some(warning));
+    }
+    for product in [Product::League, Product::Valorant] {
+        if running(product) {
+            if let Ok(active_name) = current_account_name()
+                && let Ok(Some(profile)) = store.existing(&active_name)
+                && store.profile(&profile).is_ok()
+            {
+                log::info!(
+                    "launch.resume.matched_profile profile={profile:?} product={}",
+                    product.label()
+                );
+                return (
+                    Some(Operation::Resume {
+                        name: profile,
+                        product,
+                    }),
+                    None,
+                );
+            }
+            return (
+                None,
+                Some(format!(
+                    "{} is already running outside qSwitch. Close it before launching or switching profiles.",
+                    product.label()
+                )),
+            );
+        }
+    }
+    (None, None)
+}
+
+fn track_and_backup(
+    store: &Store,
+    name: &str,
+    product: Product,
+    queue_error: Option<String>,
+    stop: &AtomicBool,
+) -> io::Result<String> {
+    // Direct-launch Riot Client can tear down its local API with the game, so
+    // capture metadata while the game is still running and fall back at exit.
+    let mut icon = None;
+    let mut next_icon_try = Instant::now();
+    let capture_level = matches!(product, Product::League);
+    let mut league_level = None;
+    let mut league_level_error = None;
+    let mut next_level_try = capture_level.then(Instant::now);
+    let mut league_rank = None;
+    let mut rank_captured = false;
+    let mut league_rank_error = None;
+    let mut next_rank_try = capture_level.then(Instant::now);
+    while !processes(&[product.process()])?.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            log::info!("game.switch close_running=1 profile={name:?}");
+            close_processes()?;
+            break;
+        }
+        let now = Instant::now();
+        if icon.is_none() && now >= next_icon_try {
+            if let Ok(id) = current_icon() {
+                log::debug!("avatar.metadata.ready icon_id={id}");
+                icon = Some(id);
+            }
+            next_icon_try = Instant::now() + Duration::from_secs(5);
+        }
+        if let Some(next_try) = next_level_try
+            && now >= next_try
+        {
+            match current_league_level() {
+                Ok(level) => {
+                    log::debug!("level.metadata.ready game=League level={level}");
+                    league_level = Some(level);
+                    league_level_error = None;
+                    next_level_try = Some(Instant::now() + Duration::from_secs(60));
+                }
+                Err(error) => {
+                    league_level_error = Some(error);
+                    next_level_try = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+        if let Some(next_try) = next_rank_try
+            && now >= next_try
+        {
+            match current_league_rank() {
+                Ok(rank) => {
+                    log::debug!("rank.metadata.ready game=League rank={rank:?}");
+                    league_rank = rank;
+                    rank_captured = true;
+                    league_rank_error = None;
+                    next_rank_try = Some(Instant::now() + Duration::from_secs(60));
+                }
+                Err(error) => {
+                    league_rank_error = Some(error);
+                    next_rank_try = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    log::info!(
+        "game.exited process={} flush_wait_seconds=2",
+        product.process()
+    );
+    if capture_level {
+        match current_league_level() {
+            Ok(level) => {
+                log::debug!("level.metadata.ready game=League level={level}");
+                league_level = Some(level);
+                league_level_error = None;
+            }
+            Err(error) => league_level_error = Some(error),
+        }
+    }
+    thread::sleep(Duration::from_secs(2));
+    let icon = icon.or_else(capture_icon);
+    if capture_level && league_level.is_none() {
+        match current_league_level() {
+            Ok(level) => {
+                log::debug!("level.metadata.ready game=League level={level}");
+                league_level = Some(level);
+                league_level_error = None;
+            }
+            Err(error) => league_level_error = Some(error),
+        }
+    }
+    if capture_level
+        && league_level.is_none()
+        && let Some(error) = &league_level_error
+    {
+        log::warn!("level.metadata.unavailable game=League error={error}");
+    }
+    if capture_level
+        && !rank_captured
+        && let Some(error) = &league_rank_error
+    {
+        log::warn!("rank.metadata.unavailable game=League error={error}");
+    }
+    log::info!("account.backup.begin profile={name:?}");
+    let backup = store.backup(name);
+    match &backup {
+        Ok(()) => log::info!("account.backup.complete profile={name:?}"),
+        Err(error) => log::error!("account.backup.failed profile={name:?} error={error}"),
+    }
+    clear_active_launch(store);
+    let cleanup = close_processes();
+    if backup.is_ok() {
+        if icon.is_some() {
+            update_avatar(store, name, icon, false);
+        }
+        if capture_level && let Some(level) = league_level {
+            match store.set_league_level(name, level) {
+                Ok(()) => {
+                    log::debug!("level.save.complete profile={name:?} game=League level={level}")
+                }
+                Err(error) => {
+                    log::warn!("level.save.failed profile={name:?} error={error}")
+                }
+            }
+        }
+        if capture_level && rank_captured {
+            let result = match &league_rank {
+                Some(rank) => store.set_league_rank(name, rank),
+                None => store.clear_league_rank(name),
+            };
+            match result {
+                Ok(()) => log::debug!(
+                    "rank.save.complete profile={name:?} game=League rank={league_rank:?}"
+                ),
+                Err(error) => {
+                    log::warn!("rank.save.failed profile={name:?} error={error}")
+                }
+            }
+        }
+    }
+    match (backup, cleanup) {
+        (Ok(()), Ok(())) => Ok(format!(
+            "{} closed. Profile {name} backed up.{}",
+            product.label(),
+            queue_error
+                .map(|error| format!(" {error}"))
+                .unwrap_or_default()
+        )),
+        (Err(e), cleanup) => Err(io::Error::new(
+            e.kind(),
+            format!("Profile {name} backup failed: {e}. Riot cleanup: {cleanup:?}"),
+        )),
+        (Ok(()), Err(e)) => Err(io::Error::new(
+            e.kind(),
+            format!("Profile backed up, but Riot cleanup failed: {e}"),
+        )),
+    }
 }
 
 pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Result<String> {
@@ -834,12 +1536,19 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
         Operation::Save { .. } => "save",
         Operation::Prepare => "prepare",
         Operation::Launch { .. } => "launch",
+        Operation::Resume { .. } => "resume",
+        Operation::SetNote { .. } => "set_note",
         Operation::Delete(_) => "delete",
     };
     log::info!("operation.begin action={action}");
     let result = (|| match operation {
-        Operation::Save { name, overwrite } => {
+        Operation::Save {
+            name,
+            note,
+            overwrite,
+        } => {
             crate::profiles::validate_name(&name)?;
+            crate::profiles::validate_note(&note)?;
             log::info!("account.save profile={name:?} overwrite={overwrite}");
             let existing = store.existing(&name).map_err(|e| {
                 io::Error::new(
@@ -870,6 +1579,12 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
                     ),
                 )
             })?;
+            store.set_profile_note(&name, &note).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("Account {name} was saved, but its note could not be stored: {e}"),
+                )
+            })?;
             let avatar_ready = update_avatar(store, &name, icon, true);
             Ok(format!(
                 "Saved profile {name}.{}",
@@ -888,6 +1603,17 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
             spawn_client(client, &[])?;
             Ok("Riot Client opened. Log in with Stay signed in checked, then return to qSwitch and choose I've signed in. Do not click Sign Out.".into())
         }
+        Operation::SetNote { name, note } => {
+            store.set_profile_note(&name, &note).map_err(|e| {
+                io::Error::new(e.kind(), format!("Could not update note for {name}: {e}"))
+            })?;
+            log::info!("account.note.updated profile={name:?}");
+            Ok(if note.is_empty() {
+                format!("Removed note for {name}.")
+            } else {
+                format!("Updated note for {name}.")
+            })
+        }
         Operation::Delete(name) => {
             store.profile(&name)?;
             log::info!("account.delete profile={name:?}");
@@ -895,13 +1621,23 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
             store.delete(&name)?;
             Ok(format!("Deleted profile {name}."))
         }
-        Operation::Launch { name, product } => {
+        Operation::Launch {
+            name,
+            product,
+            queue,
+            roles,
+            start_queue,
+        } => {
             store.profile(&name)?;
             log::info!("game.launch profile={name:?} product={}", product.label());
             let client = client_path()?;
             close_processes()?;
             store.swap_in(&name)?;
-            spawn_client(client, product.args())?;
+            store.set_active_launch(&name, product.key())?;
+            if let Err(error) = spawn_client(client, product.args()) {
+                clear_active_launch(store);
+                return Err(error);
+            }
             log::info!(
                 "game.wait_start process={} timeout_seconds=180",
                 product.process()
@@ -911,12 +1647,14 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
                 if stop.load(Ordering::Relaxed) {
                     log::info!("game.switch before_start=1 profile={name:?}");
                     close_processes()?;
+                    clear_active_launch(store);
                     return Ok(format!(
                         "Cancelled {} launch to switch accounts before it started.",
                         product.label()
                     ));
                 }
                 if Instant::now() >= deadline {
+                    clear_active_launch(store);
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
@@ -928,155 +1666,30 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
                 thread::sleep(Duration::from_millis(300));
             }
             log::info!("game.started process={}", product.process());
-            // Direct-launch Riot Client can tear down its local API with the game, so
-            // capture metadata while the game is still running and fall back at exit.
-            let mut icon = None;
-            let mut next_icon_try = Instant::now();
-            let capture_level = matches!(product, Product::League);
-            let mut league_level = None;
-            let mut league_level_error = None;
-            let mut next_level_try = capture_level.then(Instant::now);
-            let mut league_rank = None;
-            let mut rank_captured = false;
-            let mut league_rank_error = None;
-            let mut next_rank_try = capture_level.then(Instant::now);
-            while !processes(&[product.process()])?.is_empty() {
-                if stop.load(Ordering::Relaxed) {
-                    log::info!("game.switch close_running=1 profile={name:?}");
-                    close_processes()?;
-                    break;
-                }
-                let now = Instant::now();
-                if icon.is_none() && now >= next_icon_try {
-                    if let Ok(id) = current_icon() {
-                        log::debug!("avatar.metadata.ready icon_id={id}");
-                        icon = Some(id);
-                    }
-                    next_icon_try = Instant::now() + Duration::from_secs(5);
-                }
-                if let Some(next_try) = next_level_try
-                    && now >= next_try
-                {
-                    match current_league_level() {
-                        Ok(level) => {
-                            log::debug!("level.metadata.ready game=League level={level}");
-                            league_level = Some(level);
-                            league_level_error = None;
-                            next_level_try = Some(Instant::now() + Duration::from_secs(60));
-                        }
-                        Err(error) => {
-                            league_level_error = Some(error);
-                            next_level_try = Some(Instant::now() + Duration::from_secs(5));
-                        }
-                    }
-                }
-                if let Some(next_try) = next_rank_try
-                    && now >= next_try
-                {
-                    match current_league_rank() {
-                        Ok(rank) => {
-                            log::debug!("rank.metadata.ready game=League rank={rank:?}");
-                            league_rank = rank;
-                            rank_captured = true;
-                            league_rank_error = None;
-                            next_rank_try = Some(Instant::now() + Duration::from_secs(60));
-                        }
-                        Err(error) => {
-                            league_rank_error = Some(error);
-                            next_rank_try = Some(Instant::now() + Duration::from_secs(5));
-                        }
-                    }
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-            log::info!(
-                "game.exited process={} flush_wait_seconds=2",
-                product.process()
-            );
-            if capture_level {
-                match current_league_level() {
-                    Ok(level) => {
-                        log::debug!("level.metadata.ready game=League level={level}");
-                        league_level = Some(level);
-                        league_level_error = None;
-                    }
-                    Err(error) => league_level_error = Some(error),
-                }
-            }
-            thread::sleep(Duration::from_secs(2));
-            let icon = icon.or_else(capture_icon);
-            if capture_level && league_level.is_none() {
-                match current_league_level() {
-                    Ok(level) => {
-                        log::debug!("level.metadata.ready game=League level={level}");
-                        league_level = Some(level);
-                        league_level_error = None;
-                    }
-                    Err(error) => league_level_error = Some(error),
-                }
-            }
-            if capture_level
-                && league_level.is_none()
-                && let Some(error) = &league_level_error
+            let mut queue_error = None;
+            if let Some(queue) = queue
+                && product == Product::League
             {
-                log::warn!("level.metadata.unavailable game=League error={error}");
-            }
-            if capture_level
-                && !rank_captured
-                && let Some(error) = &league_rank_error
-            {
-                log::warn!("rank.metadata.unavailable game=League error={error}");
-            }
-            log::info!("account.backup.begin profile={name:?}");
-            let backup = store.backup(&name);
-            match &backup {
-                Ok(()) => log::info!("account.backup.complete profile={name:?}"),
-                Err(error) => log::error!("account.backup.failed profile={name:?} error={error}"),
-            }
-            let cleanup = close_processes();
-            if backup.is_ok() {
-                if icon.is_some() {
-                    update_avatar(store, &name, icon, false);
-                }
-                if capture_level && let Some(level) = league_level {
-                    match store.set_league_level(&name, level) {
-                        Ok(()) => log::debug!(
-                            "level.save.complete profile={name:?} game=League level={level}"
-                        ),
-                        Err(error) => {
-                            log::warn!("level.save.failed profile={name:?} error={error}")
-                        }
+                match enter_league_lobby(queue, roles, start_queue, stop) {
+                    Ok(message) => {
+                        log::info!("game.queue.ready queue={} message={message:?}", queue.id())
                     }
-                }
-                if capture_level && rank_captured {
-                    let result = match &league_rank {
-                        Some(rank) => store.set_league_rank(&name, rank),
-                        None => store.clear_league_rank(&name),
-                    };
-                    match result {
-                        Ok(()) => log::debug!(
-                            "rank.save.complete profile={name:?} game=League rank={league_rank:?}"
-                        ),
-                        Err(error) => {
-                            log::warn!("rank.save.failed profile={name:?} error={error}")
-                        }
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    Err(error) => {
+                        log::warn!("game.queue.failed queue={} error={error}", queue.id());
+                        queue_error = Some(format!(
+                            "Could not enter the {} lobby: {error}",
+                            queue.label()
+                        ));
                     }
                 }
             }
-            match (backup, cleanup) {
-                (Ok(()), Ok(())) => Ok(format!(
-                    "{} closed. Profile {name} backed up.",
-                    product.label()
-                )),
-                (Err(e), cleanup) => Err(io::Error::new(
-                    e.kind(),
-                    format!("Profile {name} backup failed: {e}. Riot cleanup: {cleanup:?}"),
-                )),
-                (Ok(()), Err(e)) => Err(io::Error::new(
-                    e.kind(),
-                    format!("Profile backed up, but Riot cleanup failed: {e}"),
-                )),
-            }
+            track_and_backup(store, &name, product, queue_error, stop)
+        }
+        Operation::Resume { name, product } => {
+            store.profile(&name)?;
+            log::info!("game.resume profile={name:?} product={}", product.label());
+            track_and_backup(store, &name, product, None, stop)
         }
     })();
     match &result {
@@ -1157,6 +1770,41 @@ mod tests {
     }
 
     #[test]
+    fn riot_id_metadata_is_parsed_without_echoing_payload() {
+        assert_eq!(
+            account_name(br#"{"userInfo":{"acct":{"game_name":"eby","tag_line":"stflr"}}}"#)
+                .unwrap(),
+            "eby#stflr"
+        );
+        assert_eq!(
+            account_name(br#"{"userInfo":{"acct":{"game_name":"eby"}}}"#).unwrap(),
+            "eby"
+        );
+        assert_eq!(
+            account_name(br#"{"userInfo":{"preferred_username":"Fallback"}}"#).unwrap(),
+            "Fallback"
+        );
+        assert_eq!(
+            account_name(br#"{"userInfo":{"lol_account":{"summoner_name":"Summoner"}}}"#).unwrap(),
+            "Summoner"
+        );
+        assert_eq!(
+            display_name(br#"{"gameName":"eby","tagLine":"stflr"}"#).unwrap(),
+            "eby#stflr"
+        );
+        assert!(display_name(br#"{"gameName":"eby"}"#).is_err());
+        assert!(display_name(br#"{"gameName":"bad/name","tagLine":"x"}"#).is_err());
+        for payload in [
+            &br#"{"userInfo":{"acct":{"game_name":"bad/name"}}}"#[..],
+            &br#"{"userInfo":{}}"#[..],
+            &b"not json"[..],
+        ] {
+            let error = account_name(payload).unwrap_err();
+            assert!(!error.to_string().contains("bad/name"));
+        }
+    }
+
+    #[test]
     fn league_rank_metadata_is_parsed_without_echoing_payload() {
         assert_eq!(
             ranked_rank(br#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"EMERALD","division":"I"}}}"#)
@@ -1205,8 +1853,88 @@ mod tests {
     }
 
     #[test]
+    fn league_queue_lobby_payloads_use_known_queue_ids() {
+        assert_eq!(LeagueQueue::ALL.map(LeagueQueue::id), [420, 440, 450, 1700]);
+        assert_eq!(
+            LeagueQueue::ALL.map(LeagueQueue::label),
+            ["SOLO/DUO", "FLEX", "ARAM", "ARENA"]
+        );
+        for queue in LeagueQueue::ALL {
+            let value: serde_json::Value = serde_json::from_str(&queue_lobby_body(queue)).unwrap();
+            assert_eq!(value["queueId"], queue.id());
+        }
+        assert!(LeagueQueue::SoloDuo.uses_roles());
+        assert!(LeagueQueue::Flex.uses_roles());
+        assert!(!LeagueQueue::Aram.uses_roles());
+        assert!(!LeagueQueue::Arena.uses_roles());
+        assert_eq!(
+            LeagueRole::ALL.map(LeagueRole::label),
+            ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT", "FILL"]
+        );
+        assert_eq!(
+            LeagueRole::ALL.map(LeagueRole::api),
+            ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY", "FILL"]
+        );
+        let roles = LeagueRoles {
+            first: LeagueRole::Mid,
+            second: LeagueRole::Support,
+        };
+        let value: serde_json::Value = serde_json::from_str(&role_preferences_body(roles)).unwrap();
+        assert_eq!(value["firstPreference"], "MIDDLE");
+        assert_eq!(value["secondPreference"], "UTILITY");
+        let mut swapped = LeagueRoles::default();
+        swapped.select(true, LeagueRole::Jungle);
+        assert_eq!(
+            swapped,
+            LeagueRoles {
+                first: LeagueRole::Jungle,
+                second: LeagueRole::Top,
+            }
+        );
+        swapped.select(false, LeagueRole::Jungle);
+        assert_eq!(
+            swapped,
+            LeagueRoles {
+                first: LeagueRole::Top,
+                second: LeagueRole::Jungle,
+            }
+        );
+        assert!(lobby_started_message(LeagueQueue::SoloDuo, true).contains("started matchmaking"));
+        assert!(lobby_started_message(LeagueQueue::SoloDuo, false).contains("not started"));
+    }
+
+    #[test]
+    fn gameflow_phase_is_parsed_as_a_json_string() {
+        assert_eq!(gameflow_phase(br#""None""#).unwrap(), "None");
+        assert_eq!(gameflow_phase(br#""Lobby""#).unwrap(), "Lobby");
+        for payload in [
+            &br#"{"phase":"None"}"#[..],
+            &br#"null"#[..],
+            &br#"123"#[..],
+            &b"None"[..],
+        ] {
+            assert!(gameflow_phase(payload).is_err());
+        }
+        assert!(json_true(b"true"));
+        for payload in [&b"false"[..], &b"1"[..], &b"\"true\""[..], &b"not json"[..]] {
+            assert!(!json_true(payload));
+        }
+    }
+
+    #[test]
     fn avatar_download_cannot_forward_local_credentials_or_inject_paths() {
         assert!(http_get(ICON_HOST, 443, "/", Some("fixture-password"), 1024).is_err());
+        assert!(
+            http_post(
+                ICON_HOST,
+                443,
+                "/",
+                Some(b"{}"),
+                Some("fixture-password"),
+                1024
+            )
+            .is_err()
+        );
         assert!(valid_icon_version("16.24.1"));
         for version in [
             "",
@@ -1302,5 +2030,9 @@ mod tests {
         );
         assert_eq!(Product::League.process(), "LeagueClient");
         assert_eq!(Product::Valorant.process(), "VALORANT-Win64-Shipping");
+        for product in [Product::League, Product::Valorant] {
+            assert_eq!(Product::from_key(product.key()), Some(product));
+        }
+        assert_eq!(Product::from_key("other"), None);
     }
 }

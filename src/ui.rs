@@ -5,7 +5,7 @@ use std::{
     ops::Range,
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -15,9 +15,10 @@ use gpui::{
     Animation, AnimationExt, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, PathStyle, Pixels, Point, ShapedLine, SharedString,
-    StrokeOptions, Style, StyledImage, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, PathStyle, Pixels, Point, RenderImage, ShapedLine,
+    SharedString, StrokeOptions, Style, StyledImage, TextRun, UTF16Selection, UnderlineStyle,
+    Window, WindowBounds, WindowOptions, actions, div, fill, point, prelude::*, px, relative, rgb,
+    size,
 };
 use unicode_segmentation::*;
 
@@ -638,7 +639,7 @@ impl Render for TextInput {
         div()
             .id("profile-name")
             .role(gpui::Role::TextInput)
-            .aria_label("Account name")
+            .aria_label("Profile note")
             .aria_value(self.content.clone())
             .aria_placeholder(self.placeholder.clone())
             .on_a11y_action(gpui::AccessibleAction::SetValue, {
@@ -703,8 +704,8 @@ impl Focusable for TextInput {
 
 use crate::{
     particles,
-    profiles::{Store, validate_name},
-    riot::{self, AvailableUpdate, Operation, Product},
+    profiles::{Store, validate_note},
+    riot::{self, AvailableUpdate, LeagueQueue, LeagueRole, LeagueRoles, Operation, Product},
 };
 
 #[derive(Clone)]
@@ -717,12 +718,32 @@ enum UiAction {
     Delete(String),
     Launch(String, Product),
     ChangeAccount(String, Product),
+    ChooseQueue(LeagueQueue),
+    ToggleRolePicker(RoleSlot),
+    PickRole(RoleSlot, LeagueRole),
+    ToggleStartQueue,
+    EditNote(String),
+    SaveNote,
     ToggleTheme,
     Confirm,
     Cancel,
-    Refresh,
     OpenRelease,
     DismissUpdate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoleSlot {
+    First,
+    Second,
+}
+
+#[derive(Clone)]
+struct QueuePrompt {
+    name: String,
+    change: bool,
+    start_queue: bool,
+    roles: LeagueRoles,
+    role_picker: Option<RoleSlot>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -775,6 +796,7 @@ enum Icon {
     Restore,
     Sun,
     Moon,
+    Note,
 }
 
 #[derive(Clone, Copy)]
@@ -979,6 +1001,13 @@ fn focus_ring(color: u32) -> Vec<BoxShadow> {
     }]
 }
 
+fn riot_id_parts(name: &str) -> (&str, Option<&str>) {
+    match name.split_once('#') {
+        Some((game, tag)) => (game, Some(tag)),
+        None => (name, None),
+    }
+}
+
 fn hud_label(text: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
     div()
         .font_family(font_mono())
@@ -986,6 +1015,63 @@ fn hud_label(text: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
         .text_size(px(11.))
         .text_color(color)
         .child(text.into())
+}
+
+fn decode_role_icon(bytes: &[u8]) -> Arc<RenderImage> {
+    let mut data = image::load_from_memory(bytes)
+        .expect("embedded role icon should decode")
+        .into_rgba8();
+    // GPUI render images are BGRA.
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([image::Frame::new(data)]))
+}
+
+fn role_icon(role: LeagueRole, blue: bool) -> Arc<RenderImage> {
+    static ICONS: OnceLock<[(Arc<RenderImage>, Arc<RenderImage>); 6]> = OnceLock::new();
+    let icons = ICONS.get_or_init(|| {
+        [
+            (
+                decode_role_icon(include_bytes!("role-icons/top.png")),
+                decode_role_icon(include_bytes!("role-icons/top-blue.png")),
+            ),
+            (
+                decode_role_icon(include_bytes!("role-icons/jungle.png")),
+                decode_role_icon(include_bytes!("role-icons/jungle-blue.png")),
+            ),
+            (
+                decode_role_icon(include_bytes!("role-icons/middle.png")),
+                decode_role_icon(include_bytes!("role-icons/middle-blue.png")),
+            ),
+            (
+                decode_role_icon(include_bytes!("role-icons/bottom.png")),
+                decode_role_icon(include_bytes!("role-icons/bottom-blue.png")),
+            ),
+            (
+                decode_role_icon(include_bytes!("role-icons/utility.png")),
+                decode_role_icon(include_bytes!("role-icons/utility-blue.png")),
+            ),
+            (
+                decode_role_icon(include_bytes!("role-icons/fill.png")),
+                decode_role_icon(include_bytes!("role-icons/fill-blue.png")),
+            ),
+        ]
+    });
+    let index = match role {
+        LeagueRole::Top => 0,
+        LeagueRole::Jungle => 1,
+        LeagueRole::Mid => 2,
+        LeagueRole::Bottom => 3,
+        LeagueRole::Support => 4,
+        LeagueRole::Fill => 5,
+    };
+    let (gold, blue_icon) = &icons[index];
+    if blue {
+        blue_icon.clone()
+    } else {
+        gold.clone()
+    }
 }
 
 fn icon(kind: Icon, size: f32) -> impl IntoElement {
@@ -1118,6 +1204,16 @@ fn icon(kind: Icon, size: f32) -> impl IntoElement {
                         path.line_to(p(8. + 7.2 * cos, 8. + 7.2 * sin));
                     }
                 }
+                Icon::Note => {
+                    path.move_to(p(3., 13.));
+                    path.line_to(p(4., 9.5));
+                    path.line_to(p(10.5, 3.));
+                    path.line_to(p(13., 5.5));
+                    path.line_to(p(6.5, 12.));
+                    path.close();
+                    path.move_to(p(9., 4.5));
+                    path.line_to(p(11.5, 7.));
+                }
                 Icon::Moon => {
                     path.move_to(p(8., 2.));
                     path.arc_to(
@@ -1212,7 +1308,10 @@ fn confirm_meta(operation: &Operation) -> (&'static str, &'static str, Icon, boo
             true,
         ),
         Operation::Delete(_) => ("Delete saved profile", "DELETE PROFILE", Icon::Trash, true),
-        Operation::Launch { .. } => ("Confirm action", "CONFIRM", Icon::Check, false),
+        Operation::Launch { .. } | Operation::Resume { .. } => {
+            ("Confirm action", "CONFIRM", Icon::Check, false)
+        }
+        Operation::SetNote { .. } => ("Profile note", "SAVE NOTE", Icon::Check, false),
     }
 }
 
@@ -1252,10 +1351,14 @@ pub struct Switcher {
     avatars: HashMap<String, Arc<Path>>,
     levels: HashMap<String, u32>,
     ranks: HashMap<String, String>,
+    notes: HashMap<String, String>,
     particles: Option<Entity<particles::ParticleField>>,
     input: Entity<TextInput>,
     input_error: Option<String>,
     add_step: AddAccountStep,
+    resolved_name: Option<String>,
+    note_edit: Option<String>,
+    queue_prompt: Option<QueuePrompt>,
     pending: Option<(Operation, String)>,
     update: Option<AvailableUpdate>,
     busy: bool,
@@ -1282,7 +1385,7 @@ impl Switcher {
         let input = cx.new(|cx| TextInput {
             focus_handle: cx.focus_handle().tab_stop(true),
             content: "".into(),
-            placeholder: "Account name".into(),
+            placeholder: "Profile note (optional)".into(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -1304,11 +1407,15 @@ impl Switcher {
             avatars: HashMap::new(),
             levels: HashMap::new(),
             ranks: HashMap::new(),
+            notes: HashMap::new(),
             particles: (particles::ENABLED && !cx.reduce_motion())
                 .then(|| cx.new(|_| particles::ParticleField::new())),
             input,
             input_error: None,
             add_step: AddAccountStep::Closed,
+            resolved_name: None,
+            note_edit: None,
+            queue_prompt: None,
             pending: None,
             update: None,
             busy: false,
@@ -1525,8 +1632,33 @@ impl Switcher {
         );
         self.error = false;
         self.status = match &operation {
-            Some(Operation::Launch { name, product }) => format!(
+            Some(Operation::Launch {
+                name,
+                product,
+                queue: Some(queue),
+                start_queue,
+                ..
+            }) => {
+                if *start_queue {
+                    format!(
+                        "Launching {} as {name} and entering the {} lobby, then starting the queue. Accept the ready check yourself. Keep qSwitch open.",
+                        product.label(),
+                        queue.label()
+                    )
+                } else {
+                    format!(
+                        "Launching {} as {name} and entering the {} lobby without starting the queue. Keep qSwitch open.",
+                        product.label(),
+                        queue.label()
+                    )
+                }
+            }
+            Some(Operation::Launch { name, product, .. }) => format!(
                 "Launching {} as {name}. Tracking the game until exit, then backing up. Keep qSwitch open.",
+                product.label()
+            ),
+            Some(Operation::Resume { name, product }) => format!(
+                "Resuming tracking {} as {name} after an earlier close. Keep qSwitch open until the game exits, then the profile is backed up.",
                 product.label()
             ),
             Some(_) => "Working… Closing Riot processes and updating local session data.".into(),
@@ -1534,22 +1666,31 @@ impl Switcher {
         };
         let completed_operation = operation.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        if let Some(Operation::Launch { name, product }) = &operation {
+        if let Some(Operation::Launch { name, product, .. } | Operation::Resume { name, product }) =
+            &operation
+        {
             self.active_launch = Some((name.clone(), *product));
             self.launch_stop = Some(stop.clone());
         } else {
             self.active_launch = None;
             self.launch_stop = None;
         }
+        let detect_resume = operation.is_none();
         // All process polling and filesystem work stays on the background executor.
         let task = cx.background_executor().spawn(async move {
             let result = operation
                 .map(|op| riot::execute(&store, op, &stop))
                 .transpose();
+            let resume = if detect_resume {
+                riot::detect_resume(&store)
+            } else {
+                (None, None)
+            };
             let list = store.list();
             let mut avatars = HashMap::new();
             let mut levels = HashMap::new();
             let mut ranks = HashMap::new();
+            let mut notes = HashMap::new();
             if let Ok(names) = &list {
                 for name in names {
                     match store.avatar_path(name) {
@@ -1579,22 +1720,39 @@ impl Switcher {
                             log::warn!("rank.cached.unavailable profile={name:?} error={error}")
                         }
                     }
+                    match store.profile_note(name) {
+                        Ok(Some(note)) => {
+                            notes.insert(name.clone(), note);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("note.cached.unavailable profile={name:?} error={error}")
+                        }
+                    }
                 }
             }
-            (result, list, avatars, levels, ranks)
+            (result, list, avatars, levels, ranks, notes, resume)
         });
         cx.spawn(async move |entity, cx| {
-            let (result, list, avatars, levels, ranks) = task.await;
+            let (result, list, avatars, levels, ranks, notes, (resume, warning)) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 let succeeded = result.is_ok();
                 view.busy = false;
-                if matches!(&completed_operation, Some(Operation::Launch { .. })) {
+                if matches!(
+                    &completed_operation,
+                    Some(Operation::Launch { .. } | Operation::Resume { .. })
+                ) {
                     view.active_launch = None;
                     view.launch_stop = None;
+                    view.queue_prompt = None;
                 }
                 view.avatars = avatars;
                 view.levels = levels;
                 view.ranks = ranks;
+                view.notes = notes;
+                if succeeded && matches!(&completed_operation, Some(Operation::Save { .. })) {
+                    view.resolved_name = None;
+                }
                 if let Some(operation) = &completed_operation {
                     view.add_step = view.add_step.after_operation(operation, result.is_ok());
                 }
@@ -1620,9 +1778,16 @@ impl Switcher {
                             .push_str(&format!(" Could not list profiles: {error}"));
                     }
                 }
+                if let Some(warning) = warning {
+                    log::warn!("ui.launch.warning message={warning}");
+                    view.error = true;
+                    view.status = warning;
+                }
                 if succeeded {
                     if let Some(next) = view.next_launch.take() {
                         view.run(Some(next), cx);
+                    } else if let Some(operation) = resume {
+                        view.run(Some(operation), cx);
                     }
                 } else {
                     view.next_launch = None;
@@ -1669,6 +1834,44 @@ impl Switcher {
         cx.notify();
     }
 
+    fn resolve_account_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = false;
+        self.input_error = None;
+        self.status = "Reading the signed-in Riot ID…".into();
+        let task = cx
+            .background_executor()
+            .spawn(async { riot::current_account_name() });
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update_in(cx, |view, window, cx| {
+                view.busy = false;
+                match result {
+                    Ok(name) => {
+                        view.resolved_name = Some(name.clone());
+                        view.add_step = AddAccountStep::Name;
+                        view.error = false;
+                        view.status = format!(
+                            "Riot ID {name} detected. Add an optional note, then choose Save account."
+                        );
+                        window.focus(&view.input.focus_handle(cx), cx);
+                    }
+                    Err(error) => {
+                        log::error!("account.riot_id.failed error={error}");
+                        view.error = true;
+                        view.status = format!("Could not read the Riot ID: {error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         log::debug!(
             "ui.action name={} add_step={:?} busy={} confirmation={}",
@@ -1681,10 +1884,15 @@ impl Switcher {
                 UiAction::Delete(_) => "delete_profile",
                 UiAction::Launch(_, _) => "launch_game",
                 UiAction::ChangeAccount(_, _) => "change_account",
+                UiAction::ChooseQueue(_) => "choose_queue",
+                UiAction::ToggleRolePicker(_) => "toggle_role_picker",
+                UiAction::PickRole(_, _) => "pick_role",
+                UiAction::ToggleStartQueue => "toggle_start_queue",
+                UiAction::EditNote(_) => "edit_note",
+                UiAction::SaveNote => "save_note",
                 UiAction::ToggleTheme => "toggle_theme",
                 UiAction::Confirm => "confirm",
                 UiAction::Cancel => "cancel",
-                UiAction::Refresh => "refresh",
                 UiAction::OpenRelease => "open_release",
                 UiAction::DismissUpdate => "dismiss_update",
             },
@@ -1695,62 +1903,120 @@ impl Switcher {
         if (self.busy
             && !matches!(
                 action,
-                UiAction::ChangeAccount(_, _) | UiAction::ToggleTheme
-            ))
+                UiAction::ChangeAccount(_, _)
+                    | UiAction::ChooseQueue(_)
+                    | UiAction::ToggleRolePicker(_)
+                    | UiAction::PickRole(_, _)
+                    | UiAction::ToggleStartQueue
+                    | UiAction::ToggleTheme
+            )
+            && !(matches!(action, UiAction::Cancel) && self.queue_prompt.is_some()))
             || (self.pending.is_some()
                 && !matches!(
                     action,
                     UiAction::Confirm | UiAction::Cancel | UiAction::ToggleTheme
+                ))
+            || (self.queue_prompt.is_some()
+                && !matches!(
+                    action,
+                    UiAction::ChooseQueue(_)
+                        | UiAction::ToggleRolePicker(_)
+                        | UiAction::PickRole(_, _)
+                        | UiAction::ToggleStartQueue
+                        | UiAction::Cancel
+                        | UiAction::ToggleTheme
                 ))
         {
             log::debug!("ui.action.ignored reason=busy_or_confirmation");
             return;
         }
         match action {
-            UiAction::Add if self.add_step == AddAccountStep::Closed => {
+            UiAction::Add
+                if self.add_step == AddAccountStep::Closed && self.note_edit.is_none() =>
+            {
                 self.input.update(cx, |input, cx| {
                     let length = input.content.encode_utf16().count();
                     input.replace_text_in_range(Some(0..length), "", window, cx);
                 });
                 self.add_step = AddAccountStep::Choose;
+                self.resolved_name = None;
                 self.input_error = None;
                 self.error = false;
                 self.status = "Choose how to add a Riot account.".into();
                 window.focus(&self.dialog_primary_focus, cx);
             }
             UiAction::SaveCurrent if self.add_step == AddAccountStep::Choose => {
-                self.add_step = AddAccountStep::Name;
-                self.input_error = None;
-                self.error = false;
-                self.status = "Name your current Riot login, then choose Save account.".into();
-                window.focus(&self.input.focus_handle(cx), cx);
+                self.resolve_account_name(window, cx);
             }
             UiAction::SignedIn if self.add_step == AddAccountStep::SignIn => {
-                self.add_step = AddAccountStep::Name;
-                self.input_error = None;
-                self.error = false;
-                self.status =
-                    "Name the account you just signed into, then choose Save account.".into();
-                window.focus(&self.input.focus_handle(cx), cx);
+                self.resolve_account_name(window, cx);
             }
             UiAction::Cancel => {
-                if self.pending.take().is_none() {
-                    self.add_step = AddAccountStep::Closed;
-                    self.input_error = None;
-                }
-                match self.add_step {
-                    AddAccountStep::Name => window.focus(&self.input.focus_handle(cx), cx),
-                    AddAccountStep::Choose | AddAccountStep::SignIn => {
-                        window.focus(&self.dialog_primary_focus, cx)
+                if self.queue_prompt.take().is_none() && self.pending.take().is_none() {
+                    if self.note_edit.take().is_some() {
+                        self.input_error = None;
+                    } else {
+                        self.add_step = AddAccountStep::Closed;
+                        self.input_error = None;
+                        self.resolved_name = None;
                     }
-                    AddAccountStep::Closed => window.focus(&self.focus, cx),
+                }
+                if self.note_edit.is_some() {
+                    window.focus(&self.focus, cx);
+                } else {
+                    match self.add_step {
+                        AddAccountStep::Name => window.focus(&self.input.focus_handle(cx), cx),
+                        AddAccountStep::Choose | AddAccountStep::SignIn => {
+                            window.focus(&self.dialog_primary_focus, cx)
+                        }
+                        AddAccountStep::Closed => window.focus(&self.focus, cx),
+                    }
                 }
             }
-            UiAction::Save if self.add_step == AddAccountStep::Name => {
-                let name = match validate_name(&self.input.read(cx).content) {
-                    Ok(name) => name,
+            UiAction::EditNote(name)
+                if self.add_step == AddAccountStep::Closed && self.note_edit.is_none() =>
+            {
+                let existing = self.notes.get(&name).cloned().unwrap_or_default();
+                self.input.update(cx, |input, cx| {
+                    let length = input.content.encode_utf16().count();
+                    input.replace_text_in_range(Some(0..length), existing.as_str(), window, cx);
+                });
+                self.note_edit = Some(name.clone());
+                self.input_error = None;
+                self.error = false;
+                self.status = format!("Edit the note for {name}. Leave it empty to remove it.");
+                window.focus(&self.input.focus_handle(cx), cx);
+            }
+            UiAction::SaveNote if self.note_edit.is_some() => {
+                let name = self.note_edit.clone().unwrap_or_default();
+                let note = match validate_note(&self.input.read(cx).content) {
+                    Ok(note) => note,
                     Err(error) => {
-                        log::warn!("account.name.rejected error={error}");
+                        log::warn!("account.note.rejected error={error}");
+                        self.error = true;
+                        self.status = error.to_string();
+                        self.input_error = Some(error.to_string());
+                        window.focus(&self.input.focus_handle(cx), cx);
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.note_edit = None;
+                self.input_error = None;
+                window.focus(&self.focus, cx);
+                self.run(Some(Operation::SetNote { name, note }), cx);
+            }
+            UiAction::Save if self.add_step == AddAccountStep::Name => {
+                let Some(name) = self.resolved_name.clone() else {
+                    self.error = true;
+                    self.status = "Read the signed-in Riot ID before saving.".into();
+                    cx.notify();
+                    return;
+                };
+                let note = match validate_note(&self.input.read(cx).content) {
+                    Ok(note) => note,
+                    Err(error) => {
+                        log::warn!("account.note.rejected error={error}");
                         self.error = true;
                         self.status = error.to_string();
                         self.input_error = Some(error.to_string());
@@ -1766,13 +2032,14 @@ impl Switcher {
                     .any(|n| n.to_uppercase() == name.to_uppercase());
                 let operation = Operation::Save {
                     name: name.clone(),
+                    note,
                     overwrite,
                 };
                 if overwrite {
                     self.pending = Some((
                         operation,
                         format!(
-                            "Overwrite saved account {name} with the current Riot login? Its saved session will be replaced."
+                            "Overwrite saved account {name} with the current Riot login? Its saved session and note will be replaced."
                         ),
                     ));
                     window.focus(&self.dialog_cancel_focus, cx);
@@ -1800,14 +2067,49 @@ impl Switcher {
                     self.run(Some(operation), cx);
                 }
             }
-            UiAction::Launch(name, product) if self.add_step == AddAccountStep::Closed => {
-                self.run(Some(Operation::Launch { name, product }), cx)
+            UiAction::Launch(name, product)
+                if self.add_step == AddAccountStep::Closed
+                    && self.note_edit.is_none()
+                    && self.queue_prompt.is_none() =>
+            {
+                if product == Product::League {
+                    self.queue_prompt = Some(QueuePrompt {
+                        name,
+                        change: false,
+                        start_queue: false,
+                        roles: LeagueRoles::default(),
+                        role_picker: None,
+                    });
+                    window.focus(&self.dialog_primary_focus, cx);
+                } else {
+                    self.run(
+                        Some(Operation::Launch {
+                            name,
+                            product,
+                            queue: None,
+                            roles: LeagueRoles::default(),
+                            start_queue: false,
+                        }),
+                        cx,
+                    )
+                }
             }
             UiAction::ChangeAccount(name, product)
                 if self.add_step == AddAccountStep::Closed
+                    && self.note_edit.is_none()
+                    && self.queue_prompt.is_none()
                     && self.active_launch.as_ref().map(|(_, p)| *p) == Some(product) =>
             {
-                if let Some(stop) = &self.launch_stop {
+                if product == Product::League {
+                    self.queue_prompt = Some(QueuePrompt {
+                        name,
+                        change: true,
+                        start_queue: false,
+                        roles: LeagueRoles::default(),
+                        role_picker: None,
+                    });
+                    window.focus(&self.dialog_primary_focus, cx);
+                } else if let Some(stop) = &self.launch_stop {
                     log::info!(
                         "game.switch.request profile={name:?} product={}",
                         product.label()
@@ -1816,12 +2118,70 @@ impl Switcher {
                     self.next_launch = Some(Operation::Launch {
                         name: name.clone(),
                         product,
+                        queue: None,
+                        roles: LeagueRoles::default(),
+                        start_queue: false,
                     });
                     self.error = false;
                     self.status = format!(
                         "Closing {} and Riot Client to switch to {name}…",
                         product.label()
                     );
+                }
+            }
+            UiAction::ToggleRolePicker(slot) => {
+                if let Some(prompt) = &mut self.queue_prompt {
+                    prompt.role_picker = (prompt.role_picker != Some(slot)).then_some(slot);
+                    log::info!("game.queue.role_picker slot={slot:?}");
+                }
+            }
+            UiAction::PickRole(slot, role) => {
+                if let Some(prompt) = &mut self.queue_prompt {
+                    prompt.roles.select(slot == RoleSlot::First, role);
+                    prompt.role_picker = None;
+                    log::info!(
+                        "game.queue.roles first={} second={}",
+                        prompt.roles.first.label(),
+                        prompt.roles.second.label()
+                    );
+                }
+            }
+            UiAction::ToggleStartQueue => {
+                if let Some(prompt) = &mut self.queue_prompt {
+                    prompt.start_queue = !prompt.start_queue;
+                    log::info!("game.queue.start_toggle enabled={}", prompt.start_queue);
+                }
+            }
+            UiAction::ChooseQueue(queue) => {
+                let Some(prompt) = self.queue_prompt.take() else {
+                    return;
+                };
+                let operation = Operation::Launch {
+                    name: prompt.name.clone(),
+                    product: Product::League,
+                    queue: Some(queue),
+                    roles: prompt.roles,
+                    start_queue: prompt.start_queue,
+                };
+                if prompt.change {
+                    if let Some(stop) = &self.launch_stop {
+                        log::info!(
+                            "game.switch.request profile={:?} product={} queue={} start_queue={}",
+                            prompt.name,
+                            Product::League.label(),
+                            queue.id(),
+                            prompt.start_queue
+                        );
+                        stop.store(true, Ordering::Relaxed);
+                        self.next_launch = Some(operation);
+                        self.error = false;
+                        self.status = format!(
+                            "Closing League and Riot Client to switch to {}…",
+                            prompt.name
+                        );
+                    }
+                } else if !self.busy {
+                    self.run(Some(operation), cx);
                 }
             }
             UiAction::ToggleTheme => {
@@ -1832,7 +2192,6 @@ impl Switcher {
                     input.theme = Some(Theme::from_appearance(dark))
                 });
             }
-            UiAction::Refresh if self.add_step == AddAccountStep::Closed => self.run(None, cx),
             UiAction::OpenRelease => {
                 if let Some(update) = self.update.clone() {
                     log::info!("update.open version={}", update.version);
@@ -1935,12 +2294,14 @@ impl Switcher {
             ButtonKind::Primary | ButtonKind::Danger | ButtonKind::League | ButtonKind::Valorant
         );
         let key_action = action.clone();
+        let icon_only = label.is_empty();
         let accessible_label = match &action {
             UiAction::Launch(name, product) => format!("Launch {} as {name}", product.label()),
             UiAction::ChangeAccount(name, product) => {
                 format!("Change {} account to {name}", product.label())
             }
             UiAction::Delete(name) => format!("Delete profile {name}"),
+            UiAction::EditNote(name) => format!("Edit note for {name}"),
             _ => label.to_owned(),
         };
         let button = div()
@@ -1954,9 +2315,9 @@ impl Switcher {
             .flex()
             .items_center()
             .justify_center()
-            .gap_2()
+            .when(!icon_only, |b| b.gap_2().px(px(24.)))
+            .when(icon_only, |b| b.w(px(48.)))
             .h(px(48.))
-            .px(px(24.))
             .border_1()
             .border_color(border)
             .bg(fill)
@@ -1971,7 +2332,12 @@ impl Switcher {
         } else {
             button
         };
-        button.child(label).when(enabled, |button| {
+        let button = if icon_only {
+            button
+        } else {
+            button.child(label)
+        };
+        button.when(enabled, |button| {
             let button = if let Some(handle) = focus_handle {
                 button.track_focus(handle)
             } else {
@@ -2105,23 +2471,49 @@ impl Switcher {
             Some(level) => format!("{name}. League level {level}"),
             None => name.to_owned(),
         };
+        let (game_name, tag) = riot_id_parts(name);
+        let mut name_line = div().flex().items_baseline().gap_1().min_w(px(0.)).child(
+            div()
+                .font_family(font_display())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(26.))
+                .line_height(px(30.))
+                .text_color(rgb(t.ink))
+                .truncate()
+                .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
+                .child(game_name.to_owned()),
+        );
+        if let Some(tag) = tag {
+            name_line = name_line.child(
+                div()
+                    .font_family(font_display())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(26.))
+                    .line_height(px(30.))
+                    .text_color(t.muted())
+                    .truncate()
+                    .child(format!("#{tag}")),
+            );
+        }
+        if let Some(note) = self.notes.get(name) {
+            name_line = name_line.child(
+                div()
+                    .ml(px(6.))
+                    .font_family(font_body())
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(t.muted())
+                    .truncate()
+                    .child(note.clone()),
+            );
+        }
         let name_column = div()
             .flex_1()
             .min_w(px(140.))
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .font_family(font_display())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_size(px(26.))
-                    .line_height(px(30.))
-                    .text_color(rgb(t.ink))
-                    .truncate()
-                    .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
-                    .child(name.to_owned()),
-            );
+            .child(name_line);
         let name_column = match level {
             Some(level) => {
                 let meta = div()
@@ -2222,6 +2614,8 @@ impl Switcher {
                     .as_ref()
                     .map(|(active_name, product)| (active_name.as_str(), *product));
                 let switch_ready = self.pending.is_none()
+                    && self.note_edit.is_none()
+                    && self.queue_prompt.is_none()
                     && self.add_step == AddAccountStep::Closed
                     && self.store.is_some();
                 let (league_action, league_label, league_icon, league_change) =
@@ -2234,6 +2628,17 @@ impl Switcher {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .child(self.button(
+                        ("note", index),
+                        "",
+                        Some(Icon::Note),
+                        ButtonKind::Outline,
+                        UiAction::EditNote(name.to_owned()),
+                        available,
+                        None,
+                        t,
+                        cx,
+                    ))
                     .child(self.button(
                         ("league", index),
                         league_label,
@@ -2471,7 +2876,10 @@ impl Switcher {
         title: &'static str,
         body: String,
         field: Option<gpui::AnyElement>,
+        footer_leading: Option<gpui::AnyElement>,
+        footer_bottom: Option<gpui::AnyElement>,
         buttons: Vec<gpui::AnyElement>,
+        width: f32,
         t: Theme,
     ) -> gpui::AnyElement {
         let panel = div()
@@ -2480,7 +2888,7 @@ impl Switcher {
             .aria_label(title)
             .aria_description(body.clone())
             .w_full()
-            .max_w(px(480.))
+            .max_w(px(width))
             .border_1()
             .border_color(t.line_strong())
             .bg(rgb(t.bg_raised))
@@ -2526,21 +2934,219 @@ impl Switcher {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_end()
-                    .flex_wrap()
+                    .flex_col()
                     .gap_3()
                     .px_6()
                     .py_4()
                     .border_t_1()
                     .border_color(t.line())
-                    .children(buttons),
+                    .child(if let Some(leading) = footer_leading {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(leading)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .children(buttons),
+                            )
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(buttons)
+                    })
+                    .when_some(footer_bottom, |footer, bottom| {
+                        footer.child(div().flex().justify_start().child(bottom))
+                    }),
             );
         panel
             .with_animation(
                 key,
                 Animation::new(Duration::from_millis(160)).with_easing(gpui::ease_in_out),
                 |panel, delta| panel.opacity(delta),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_role_square(
+        &self,
+        id: impl Into<ElementId>,
+        role: LeagueRole,
+        selected: bool,
+        blue_icon: bool,
+        accessible_label: String,
+        action: UiAction,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let click_action = action.clone();
+        let key_action = action;
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(accessible_label)
+            .focusable()
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(48.))
+            .border_1()
+            .border_color(if selected {
+                rgb(t.accent_ink)
+            } else {
+                t.line_strong()
+            })
+            .bg(rgb(t.bg_sunken))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(t.accent_ink)))
+            .focus(move |s| s.shadow(focus_ring(t.accent_ink)))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.act(click_action.clone(), window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        view.act(key_action.clone(), window, cx);
+                    }
+                }),
+            )
+            .child(
+                gpui::img(role_icon(role, blue_icon))
+                    .size(px(26.))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .into_any_element()
+    }
+
+    fn queue_role_boxes(
+        &self,
+        prompt: &QueuePrompt,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let slot_square = |slot: RoleSlot, role: LeagueRole| {
+            let (id, caption) = match slot {
+                RoleSlot::First => ("role-first", "Primary role"),
+                RoleSlot::Second => ("role-second", "Secondary role"),
+            };
+            self.queue_role_square(
+                id,
+                role,
+                prompt.role_picker == Some(slot),
+                false,
+                format!("{caption}: {}", role.label()),
+                UiAction::ToggleRolePicker(slot),
+                t,
+                cx,
+            )
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(slot_square(RoleSlot::First, prompt.roles.first))
+            .child(slot_square(RoleSlot::Second, prompt.roles.second))
+            .into_any_element()
+    }
+
+    fn queue_role_options(
+        &self,
+        prompt: &QueuePrompt,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let slot = prompt.role_picker?;
+        let current = match slot {
+            RoleSlot::First => prompt.roles.first,
+            RoleSlot::Second => prompt.roles.second,
+        };
+        let caption = match slot {
+            RoleSlot::First => "Primary role",
+            RoleSlot::Second => "Secondary role",
+        };
+        let mut options = div().id("role-options").flex().items_center().gap_2();
+        for (index, role) in LeagueRole::ALL.into_iter().enumerate() {
+            let selected = role == current;
+            options = options.child(self.queue_role_square(
+                ("role-option", index),
+                role,
+                selected,
+                selected,
+                format!("{caption}: {}", role.label()),
+                UiAction::PickRole(slot, role),
+                t,
+                cx,
+            ));
+        }
+        Some(options.into_any_element())
+    }
+
+    fn queue_start_toggle(&self, checked: bool, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("queue-start-toggle")
+            .role(gpui::Role::CheckBox)
+            .aria_label("Start the queue")
+            .aria_toggled(gpui::accesskit::Toggled::from(checked))
+            .focusable()
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .py(px(10.))
+            .border_1()
+            .border_color(t.line())
+            .bg(rgb(t.bg_sunken))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.line_strong()))
+            .focus(move |s| s.shadow(focus_ring(t.accent_ink)))
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.act(UiAction::ToggleStartQueue, window, cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    view.act(UiAction::ToggleStartQueue, window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .when(checked, |box_element| {
+                        box_element
+                            .border_color(rgb(t.invert_bg))
+                            .bg(rgb(t.invert_bg))
+                            .text_color(rgb(t.invert_fg))
+                            .child(icon(Icon::Check, 14.))
+                    })
+                    .when(!checked, |box_element| {
+                        box_element.border_color(t.line_strong()).bg(rgb(t.bg))
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(font_mono())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(11.))
+                    .text_color(rgb(t.ink))
+                    .child("START THE QUEUE"),
             )
             .into_any_element()
     }
@@ -2585,7 +3191,115 @@ impl Switcher {
                 title,
                 message.clone(),
                 None,
+                None,
+                None,
                 buttons,
+                480.,
+                t,
+            ));
+        }
+        if let Some(prompt) = &self.queue_prompt {
+            let body = if prompt.change {
+                format!(
+                    "Close League and Riot Client and switch to {}? Pick a queue to create its lobby. Check Start the queue to begin matchmaking automatically; accept the ready check yourself.",
+                    prompt.name
+                )
+            } else {
+                format!(
+                    "Launch League as {} and enter a lobby? Pick a queue to create its lobby. Check Start the queue to begin matchmaking automatically; accept the ready check yourself.",
+                    prompt.name
+                )
+            };
+            let mut buttons = Vec::new();
+            for (index, queue) in LeagueQueue::ALL.into_iter().enumerate() {
+                buttons.push(
+                    self.button(
+                        ("queue", index),
+                        queue.label(),
+                        Some(Icon::Play),
+                        ButtonKind::League,
+                        UiAction::ChooseQueue(queue),
+                        true,
+                        (index == 0).then_some(&self.dialog_primary_focus),
+                        t,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            let mut bottom = div().flex().flex_col().gap_3();
+            if let Some(options) = self.queue_role_options(prompt, t, cx) {
+                bottom = bottom.child(options);
+            }
+            let bottom = bottom
+                .child(self.queue_start_toggle(prompt.start_queue, t, cx))
+                .into_any_element();
+            return Some(self.dialog_shell(
+                "dialog-queue",
+                "02 / LEAGUE QUEUE",
+                "Choose a queue",
+                body,
+                None,
+                Some(self.queue_role_boxes(prompt, t, cx)),
+                Some(bottom),
+                buttons,
+                760.,
+                t,
+            ));
+        }
+        if let Some(name) = &self.note_edit {
+            let mut field = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(hud_label("PROFILE NOTE (OPTIONAL)", t.faint()))
+                .child(self.input.clone());
+            if let Some(error) = &self.input_error {
+                field = field.child(
+                    div()
+                        .font_family(font_body())
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(rgb(t.danger))
+                        .child(error.clone()),
+                );
+            }
+            let buttons = vec![
+                self.button(
+                    "cancel-note",
+                    "CANCEL",
+                    None,
+                    ButtonKind::Outline,
+                    UiAction::Cancel,
+                    true,
+                    Some(&self.dialog_cancel_focus),
+                    t,
+                    cx,
+                )
+                .into_any_element(),
+                self.button(
+                    "save-note",
+                    "SAVE NOTE",
+                    Some(Icon::Check),
+                    ButtonKind::Primary,
+                    UiAction::SaveNote,
+                    true,
+                    Some(&self.dialog_primary_focus),
+                    t,
+                    cx,
+                )
+                .into_any_element(),
+            ];
+            return Some(self.dialog_shell(
+                "dialog-note",
+                "02 / PROFILE NOTE",
+                "Edit note",
+                format!("Set an optional note for {name}. Leave it empty to remove the note."),
+                Some(field.into_any_element()),
+                None,
+                None,
+                buttons,
+                480.,
                 t,
             ));
         }
@@ -2637,7 +3351,10 @@ impl Switcher {
                     "Add account",
                     "Already signed into the account you want? Save the current login. Otherwise, sign into another account through Riot Client.".into(),
                     None,
+                    None,
+                    None,
                     buttons,
+                    480.,
                     t,
                 ))
             }
@@ -2674,7 +3391,10 @@ impl Switcher {
                     "Sign into Riot Client",
                     "In the Riot Client window, log into your next account with Stay signed in checked. Then return here. Your saved accounts stay intact; do not click Sign Out.".into(),
                     None,
+                    None,
+                    None,
                     buttons,
+                    480.,
                     t,
                 ))
             }
@@ -2682,12 +3402,39 @@ impl Switcher {
                 let field = if busy {
                     hud_label("SAVING ACCOUNT…", rgb(t.accent_ink)).into_any_element()
                 } else {
-                    let mut field = div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(hud_label("ACCOUNT NAME", t.faint()));
-                    field = field.child(self.input.clone());
+                    let mut field = div().flex().flex_col().gap_2();
+                    field = field.child(hud_label("RIOT ID", t.faint()));
+                    if let Some(name) = &self.resolved_name {
+                        let (game, tag) = riot_id_parts(name);
+                        let mut id_line = div().flex().items_baseline().gap_1().child(
+                            div()
+                                .font_family(font_display())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_size(px(22.))
+                                .line_height(px(26.))
+                                .text_color(rgb(t.ink))
+                                .child(game.to_owned()),
+                        );
+                        if let Some(tag) = tag {
+                            id_line = id_line.child(
+                                div()
+                                    .font_family(font_display())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(22.))
+                                    .line_height(px(26.))
+                                    .text_color(t.muted())
+                                    .child(format!("#{tag}")),
+                            );
+                        }
+                        field = field.child(id_line);
+                    }
+                    field = field
+                        .child(
+                            div()
+                                .pt_1()
+                                .child(hud_label("PROFILE NOTE (OPTIONAL)", t.faint())),
+                        )
+                        .child(self.input.clone());
                     if let Some(error) = &self.input_error {
                         field = field.child(
                             div()
@@ -2728,11 +3475,14 @@ impl Switcher {
                 ];
                 Some(self.dialog_shell(
                     "dialog-name",
-                    "02 / ADD ACCOUNT · NAME",
+                    "02 / ADD ACCOUNT · NOTE",
                     "Save account",
-                    "Give this Riot login a name. Stay signed in must be checked; saving closes Riot Client and captures the current login.".into(),
+                    "The Riot ID is detected automatically. Add an optional note that appears next to it. Stay signed in must be checked; saving closes Riot Client and captures the current login.".into(),
                     Some(field),
+                    None,
+                    None,
                     buttons,
+                    480.,
                     t,
                 ))
             }
@@ -2745,10 +3495,15 @@ impl Render for Switcher {
         let t = self.theme(window);
         let available = !self.busy
             && self.pending.is_none()
+            && self.note_edit.is_none()
+            && self.queue_prompt.is_none()
             && self.add_step == AddAccountStep::Closed
             && self.store.is_some();
-        let update_actions =
-            !self.busy && self.pending.is_none() && self.add_step == AddAccountStep::Closed;
+        let update_actions = !self.busy
+            && self.pending.is_none()
+            && self.note_edit.is_none()
+            && self.queue_prompt.is_none()
+            && self.add_step == AddAccountStep::Closed;
         let update_banner = self
             .update
             .as_ref()
@@ -2859,17 +3614,6 @@ impl Render for Switcher {
                                 None,
                                 t,
                                 cx,
-                            ))
-                            .child(self.button(
-                                "refresh",
-                                "REFRESH",
-                                Some(Icon::Refresh),
-                                ButtonKind::Outline,
-                                UiAction::Refresh,
-                                available,
-                                None,
-                                t,
-                                cx,
                             )),
                     ),
             )
@@ -2900,7 +3644,11 @@ impl Render for Switcher {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, _, window, cx| {
-                            if view.pending.is_some() || view.add_step != AddAccountStep::Closed {
+                            if view.pending.is_some()
+                                || view.note_edit.is_some()
+                                || view.queue_prompt.is_some()
+                                || view.add_step != AddAccountStep::Closed
+                            {
                                 view.act(UiAction::Cancel, window, cx);
                             }
                         }),
@@ -2921,7 +3669,11 @@ impl Render for Switcher {
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|view, _: &CancelDialog, window, cx| {
-                if view.pending.is_some() || view.add_step != AddAccountStep::Closed {
+                if view.pending.is_some()
+                    || view.note_edit.is_some()
+                    || view.queue_prompt.is_some()
+                    || view.add_step != AddAccountStep::Closed
+                {
                     view.act(UiAction::Cancel, window, cx);
                 }
             }))
@@ -3034,6 +3786,7 @@ mod tests {
         assert_eq!(step, AddAccountStep::SignIn);
         let save = Operation::Save {
             name: "Account B".into(),
+            note: String::new(),
             overwrite: false,
         };
         assert_eq!(step.after_operation(&save, true), AddAccountStep::SignIn);
@@ -3044,6 +3797,7 @@ mod tests {
         for overwrite in [false, true] {
             let save = Operation::Save {
                 name: "Main".into(),
+                note: "Smurf".into(),
                 overwrite,
             };
             let step = AddAccountStep::Name;
@@ -3067,11 +3821,23 @@ mod tests {
 
         let (title, label, _, destructive) = confirm_meta(&Operation::Save {
             name: "A".into(),
+            note: String::new(),
             overwrite: true,
         });
         assert_eq!(title, "Overwrite saved account");
         assert_eq!(label, "OVERWRITE ACCOUNT");
         assert!(destructive);
+    }
+
+    #[test]
+    fn league_role_icons_decode() {
+        for role in LeagueRole::ALL {
+            for blue in [false, true] {
+                let size = role_icon(role, blue).size(0);
+                assert_eq!(size.width.0, 136);
+                assert_eq!(size.height.0, 136);
+            }
+        }
     }
 
     #[test]

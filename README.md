@@ -54,7 +54,21 @@ numeric level is stored; the session response and tokens are never logged or
 saved.
 
 Launching closes Riot processes, swaps the selected session in, and tracks the
-game until it exits. Keep qSwitch open until its backup finishes. The app blocks
+game until it exits. Keep qSwitch open until its backup finishes. League
+launches (and League **CHANGE ACCOUNT**) first ask whether to enter a Solo/Duo,
+Flex, ARAM, or Arena lobby, with two role-icon squares (primary and secondary)
+on the left of the queue buttons. Clicking a role square reveals all six League
+roles; choosing a role already in the other slot swaps them. Once League is
+loaded, qSwitch creates that lobby and applies the selected roles for Solo/Duo
+and Flex. Check **START THE QUEUE** in that dialog to also start matchmaking; it is
+unchecked by default. You still accept the ready check yourself. If queue
+setup fails, tracking and backup continue and the failure is shown after the
+game exits. If qSwitch is closed while a tracked game is still running and
+reopened, it detects the running game and saved launch marker, resumes
+tracking under that profile (including **CHANGE ACCOUNT**), and backs up when
+the game exits. If the game already ended while qSwitch was closed, the
+session cannot be backed up safely and qSwitch clears the marker and warns you.
+The app blocks
 normal window closure during operations; forced termination, Windows shutdown,
 or a crash can still prevent backup. A game that has not started within three
 minutes produces an error; check login prompts or updates in Riot Client.
@@ -71,7 +85,7 @@ cursor. It is capped at 30 FPS, pauses while the window is minimized or inactive
 and is skipped when Windows reduced motion is enabled. Set
 `particles::ENABLED = false` in `src/particles.rs` to remove it entirely.
 
-The top-right profile caption shows the app version (`03 SAVED · v0.2.0`). At
+The top-right profile caption shows the app version (`03 SAVED · v0.3.0`). At
 startup qSwitch checks the public GitHub Releases API for the latest release. If
 a newer version exists, an update banner offers **Open release** (opens the
 release page in the default browser) or **Later**. The check sends no profile or
@@ -99,8 +113,8 @@ game launches require the explicit manual verification in AGENTS.md.
 `.github/workflows/ci.yml` runs the same checks on a Windows runner for pushes,
 pull requests and `v*` tags. Pushing a `v*` tag also builds the release executable
 and creates or updates the GitHub Release with `qswitch.exe` attached. Bump the
-version in `Cargo.toml` first and push the matching tag (for example `0.2.0` and
-`v0.2.0`) so the in-app update check compares versions correctly.
+version in `Cargo.toml` first and push the matching tag (for example `0.3.0` and
+`v0.3.0`) so the in-app update check compares versions correctly.
 The UI follows DESIGN.md and bundles Archivo, Inter, Instrument Serif and Geist
 Mono in `assets/fonts` (SIL Open Font License 1.1; see
 `LICENSES/FONTS-OFL-1.1.txt`). If font registration fails at startup, the app

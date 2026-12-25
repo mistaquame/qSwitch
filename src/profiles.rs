@@ -52,6 +52,17 @@ fn path_error(action: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
+pub fn validate_note(input: &str) -> io::Result<String> {
+    if input.chars().any(char::is_control) {
+        return Err(invalid("Profile notes cannot contain control characters."));
+    }
+    let note = input.trim();
+    if note.chars().count() > 80 {
+        return Err(invalid("Profile notes must be 80 characters or fewer."));
+    }
+    Ok(note.to_owned())
+}
+
 pub fn validate_name(input: &str) -> io::Result<String> {
     // Whitespace around a name is trimmed, but Windows-ambiguous endings are rejected.
     if input.chars().any(char::is_control) {
@@ -417,6 +428,52 @@ impl Store {
         write_atomic(&path, level.to_string().as_bytes())
     }
 
+    fn notes_root(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("Notes"))
+    }
+
+    fn profile_note_path(&self, name: &str) -> io::Result<PathBuf> {
+        let name = validate_name(name)?;
+        Ok(self.notes_root()?.join(format!("{name}.note")))
+    }
+
+    pub fn profile_note(&self, name: &str) -> io::Result<Option<String>> {
+        let path = self.profile_note_path(name)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 1024 {
+            return Err(invalid("Invalid cached profile note."));
+        }
+        let note = validate_note(&fs::read_to_string(&path)?)?;
+        Ok((!note.is_empty()).then_some(note))
+    }
+
+    pub fn set_profile_note(&self, name: &str, note: &str) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Cannot attach a note to a missing profile."))?;
+        let note = validate_note(note)?;
+        if note.is_empty() {
+            return self.clear_profile_note(&name);
+        }
+        write_atomic(&self.profile_note_path(&name)?, note.as_bytes())
+    }
+
+    pub fn clear_profile_note(&self, name: &str) -> io::Result<()> {
+        let path = self.profile_note_path(name)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn league_rank_path(&self, name: &str) -> io::Result<PathBuf> {
         let name = validate_name(name)?;
         Ok(self.levels_root()?.join(format!("{name}.rank")))
@@ -531,6 +588,55 @@ impl Store {
         }
         write_atomic(&self.order_path()?, names.join("\n").as_bytes())
     }
+
+    fn active_launch_path(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("active-launch.txt"))
+    }
+
+    pub fn set_active_launch(&self, name: &str, product: &str) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Cannot track a missing profile."))?;
+        if !matches!(product, "league" | "valorant") {
+            return Err(invalid("Invalid active product."));
+        }
+        write_atomic(
+            &self.active_launch_path()?,
+            format!("{product}\n{name}\n").as_bytes(),
+        )
+    }
+
+    pub fn active_launch(&self) -> io::Result<Option<(String, String)>> {
+        let path = self.active_launch_path()?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 512 {
+            return Err(invalid("Invalid active launch marker."));
+        }
+        let text = fs::read_to_string(&path)?;
+        let mut lines = text.lines();
+        let (Some(product), Some(name), None) = (lines.next(), lines.next(), lines.next()) else {
+            return Err(invalid("Invalid active launch marker."));
+        };
+        if !matches!(product, "league" | "valorant") {
+            return Err(invalid("Invalid active launch marker."));
+        }
+        Ok(Some((product.to_owned(), validate_name(name)?)))
+    }
+
+    pub fn clear_active_launch(&self) -> io::Result<()> {
+        match fs::remove_file(self.active_launch_path()?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
     pub fn existing(&self, name: &str) -> io::Result<Option<String>> {
         let name = validate_name(name)?;
         Ok(self
@@ -585,6 +691,9 @@ impl Store {
         }
         if let Err(error) = self.clear_levels(canonical_name) {
             log::warn!("level.delete.failed profile={name:?} error={error}");
+        }
+        if let Err(error) = self.clear_profile_note(canonical_name) {
+            log::warn!("note.delete.failed profile={name:?} error={error}");
         }
         Ok(())
     }
@@ -721,6 +830,46 @@ mod tests {
         fs::write(store.active.join("nested/session"), "fixture-a").unwrap();
         (temp, store)
     }
+    #[test]
+    fn profile_notes_follow_lifecycle_and_validate_content() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        assert_eq!(store.profile_note("Main").unwrap(), None);
+        store.set_profile_note("MAIN", "  Smurf  ").unwrap();
+        assert_eq!(
+            store.profile_note("Main").unwrap().as_deref(),
+            Some("Smurf")
+        );
+        assert!(store.set_profile_note("Main", "line\nbreak").is_err());
+        assert!(store.set_profile_note("Main", &"x".repeat(81)).is_err());
+        store.set_profile_note("Main", "   ").unwrap();
+        assert_eq!(store.profile_note("Main").unwrap(), None);
+        store.set_profile_note("Main", "Smurf").unwrap();
+        store.delete("main").unwrap();
+        assert_eq!(store.profile_note("Main").unwrap(), None);
+    }
+
+    #[test]
+    fn active_launch_marker_is_validated_and_cleared() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        assert_eq!(store.active_launch().unwrap(), None);
+        store.set_active_launch("main", "league").unwrap();
+        assert_eq!(
+            store.active_launch().unwrap(),
+            Some(("league".into(), "Main".into()))
+        );
+        assert!(!store.root.join("Main/active-launch.txt").exists());
+        assert!(!store.active.join("active-launch.txt").exists());
+        assert!(store.set_active_launch("Main", "other").is_err());
+        assert!(store.set_active_launch("Missing", "league").is_err());
+        fs::write(store.active_launch_path().unwrap(), "league\n../escape\n").unwrap();
+        assert!(store.active_launch().is_err());
+        store.clear_active_launch().unwrap();
+        store.clear_active_launch().unwrap();
+        assert_eq!(store.active_launch().unwrap(), None);
+    }
+
     #[test]
     fn saved_order_survives_list_and_ignores_stale_names() {
         let (_temp, store) = setup();

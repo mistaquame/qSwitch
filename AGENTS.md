@@ -9,7 +9,7 @@ The behavioral reference is the Playnite C# plugin at `F:\Programmiershit\hermes
 ## Goal and scope
 
 - A normal GPUI window that lists saved profiles, each with a **League** and a **Valorant** launch button.
-- **Add profile** captures the currently logged-in Riot session as a named profile.
+- **Add profile** captures the currently logged-in Riot session as a profile named by the signed-in Riot ID (`gameName#tagLine`), with an optional profile note shown next to the name. Each row has a square note button before League launch to edit or clear that profile's note.
 - **Prepare for new account** safely resets the active local Riot login so the user can log into another account.
 - **Delete profile** removes a saved profile after confirmation.
 - Drag a profile's number badge onto another row to reorder profiles; the order is saved in `profile-order.txt` beside `Profiles\` and numbers renumber to match.
@@ -35,7 +35,7 @@ The behavioral reference is the Playnite C# plugin at `F:\Programmiershit\hermes
 All operations below start by closing the Riot processes in the table and **waiting until they are actually gone** (retry with a timeout; the reference sleeps 1s). If a file is still locked, retry briefly and then fail with the real error — never continue as if the copy succeeded.
 
 1. **Save current session (Add profile)**
-   - Validate the profile name. If a profile with that name exists (case-insensitive), ask before overwriting.
+   - Read the signed-in Riot ID from Riot Client's local API (`/player-account/aliases/v1/display-name`, falling back to the session `userInfo`) and use it as the profile name; ask only for an optional note (max 80 characters, single line). Validate the derived name as below; if a profile with that name exists (case-insensitive), ask before overwriting.
    - Kill Riot processes and wait.
    - Recursively copy the active `Data` folder to `Profiles\<name>`. Missing `Data` is an error: the user must run Riot Client once and log in first.
    - Never make the user click "Sign Out" first; that revokes the token server-side. The "Prepare for new account" flow exists for that reason, and the Riot Client must have **Stay signed in** checked when the account was logged in.
@@ -53,9 +53,11 @@ All operations below start by closing the Riot processes in the table and **wait
    - Kill Riot processes and wait.
    - Replace active `Data` with the profile folder's contents (delete active `Data`, copy profile → active). If the swap fails, stop and report — never launch with the wrong session.
    - Spawn `RiotClientServices.exe` with the product's launch arguments.
+   - For League launches, first ask which queue to enter: Solo/Duo (420), Flex (440), ARAM (450), or Arena (1700). On the left of the queue buttons are two 48px square icon-only role selectors (primary and secondary, default TOP/JUNGLE) using League's role icons; clicking one reveals all six role icons (TOP, JUNGLE, MID, BOT, SUPPORT, FILL), and choosing the other box's role swaps them. The dialog has a **START THE QUEUE** checkbox, unchecked by default: unchecked creates the lobby only, checked also starts matchmaking. Wait for `/lol-lobby/v2/eligibility/initial-configuration-complete` to return `true` before creating the lobby, then create through the League Client local API (`/lol-lobby/v2/lobby`), set role preferences for Solo/Duo and Flex (`/lol-lobby/v2/lobby/members/localMember/position-preferences`), and, only when checked, start matchmaking (`/lol-lobby/v2/lobby/matchmaking/search`), retrying transient HTTP 423 lock responses. Never auto-accept ready checks; the user accepts manually. Queue setup failures must not skip tracking or backup; report them when the game exits.
    - Wait for the game process (`LeagueClient` or `VALORANT-Win64-Shipping`) to appear, then track it until exit. Time out with a clear error if the game never starts.
-   - While the launched product's game is open, that product's profile buttons become **CHANGE ACCOUNT** instead of being greyed out: pressing one closes the running game and Riot Client, backs up the current profile, and launches the selected profile's game once cleanup finishes. Other actions stay disabled until the game exits.
+   - While the launched product's game is open, that product's profile buttons become **CHANGE ACCOUNT** instead of being greyed out: pressing one closes the running game and Riot Client, backs up the current profile, and launches the selected profile's game once cleanup finishes. League **CHANGE ACCOUNT** asks for the queue first. Other actions stay disabled until the game exits.
    - While the game runs, capture the League icon and `summoner_level` from Riot Client's loopback session API; for League launches only, also poll the League Client's local API (`/lol-ranked/v1/current-ranked-stats`) for the Solo/Duo tier and division. Do not record metadata for games that never started.
+   - Track a launched game with `%APPDATA%\qSwitch\active-launch.txt` (profile name and product only, no credentials) from before spawning until the backup attempt. If qSwitch is closed while the tracked game is still running and is reopened, it detects the marker and running game process, resumes tracking as that profile, keeps CHANGE ACCOUNT available, and still backs up on exit. If the marker's game is gone or its profile is missing, clear the marker and warn instead of guessing which session to back up. If another game is running without a marker, try matching the signed-in Riot ID against saved profile names and resume that profile; otherwise warn that it was launched outside qSwitch.
 
 4. **Backup on game exit**
    - After the tracked game process exits, wait ~2s for Riot to flush its session files, then copy active `Data` → `Profiles\<name>` (overwriting the old backup).
@@ -70,7 +72,7 @@ All operations below start by closing the Riot processes in the table and **wait
 ### Safety and data rules
 
 - **Profile names become folder names.** Trim whitespace; reject empty names, `.`/`..`, control characters, any of `<>:"/\|?*`, trailing dots/spaces, and Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Compare names case-insensitively. Reject rather than silently sanitize, so the user can see what will be stored.
-- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures. Cached avatars and `Levels/` metadata live outside `Profiles/` and must contain only image/numeric/rank metadata, never credentials or raw API responses.
+- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures. Cached avatars, `Levels/` metadata and `Notes/` profile notes live outside `Profiles/` and must contain only image/numeric/rank/note metadata, `active-launch.txt` may hold only the product key and profile name, never credentials or raw API responses.
 - Don't delete the active `Data` folder unless it is immediately replaced from a valid saved profile, or the user confirmed "Prepare for new account".
 - Avoid destroying a good profile backup with a half-finished copy: copy into a temp directory next to the target and swap/replace only on success. If replacing fails, leave the previous backup intact.
 - Long-running work (process waits, recursive copies, polling for game exit) runs off the GPUI UI thread; disable the action buttons while busy so two operations can't interleave.
@@ -86,6 +88,7 @@ All operations below start by closing the Riot processes in the table and **wait
 | `src/particles.rs` | Optional interactive canvas particle background, its config/master switch (`ENABLED`), 30 FPS timer loop and mouse repulsion |
 | `assets/fonts/` | Bundled static fonts (Archivo, Inter, Instrument Serif Italic, Geist Mono); SIL OFL 1.1, see `LICENSES/FONTS-OFL-1.1.txt` |
 | `assets/icon.svg`, `assets/icon.ico`, `assets/icon.rc`, `build.rs` | App icon source and Windows executable resource, used by Explorer and the GPUI window |
+| `src/role-icons/` | League role position PNGs (gold + blue variants) embedded with `include_bytes!` for the queue role picker |
 | `LICENSES/` | Third-party license texts (GPUI Apache-2.0, bundled fonts OFL 1.1) |
 | `Cargo.toml` | `gpui` (pin the 0.3.x minor), `winreg` for the registry lookup, `windows-sys` (or `windows`) for process control |
 
@@ -114,11 +117,13 @@ cargo test
 cargo run
 ```
 
+After any code change, rebuild and restart the running dev instance (`qswitch.exe` started by `cargo run`) so the user is testing the latest build, then say that it was restarted. If qSwitch is busy tracking a game or another operation, wait for it to finish and back up instead of killing it mid-operation; an idle dev instance can be closed and started again with `cargo run`.
+
 Tests must not touch the real Riot install, `%LOCALAPPDATA%`, `%APPDATA%` or running processes. Cover:
 
 - Profile-name validation (valid names, case-insensitive collision, separators, `..`, reserved names, trailing dot/space).
 - Save/overwrite/swap/backup/delete against temporary directories passed in explicitly, including missing `Data` and existing-profile overwrite refusal paths.
-- Launch argument construction for both products.
+- Launch argument construction for both products, League queue IDs/lobby payloads and gameflow phase parsing.
 
 ## Manual verification (only when asked; mutates real Riot data)
 
@@ -126,7 +131,7 @@ Tests must not touch the real Riot install, `%LOCALAPPDATA%`, `%APPDATA%` or run
 2. With Riot Client logged into account A ("Stay signed in" checked), click **Add profile** → `A`; confirm `%APPDATA%\qSwitch\Profiles\A` is populated.
 3. Click **Prepare for new account**; confirm Riot Client opens on a fresh login and profile `A` is still intact.
 4. Log into account B ("Stay signed in"), add profile `B`.
-5. Launch League from `A`, then from `B`; confirm each game starts signed into the right account and the Riot Client process was not just focused instead.
+5. Launch League from `A`, then from `B`, picking a queue in the prompt; confirm each game starts signed into the right account, enters the chosen lobby and starts matchmaking, and the Riot Client process was not just focused instead. Accept the ready check manually.
 6. Close the game; confirm `Profiles\<name>` was refreshed (newer timestamps) and Riot processes were cleaned up.
 7. Repeat with Valorant for at least one profile.
 8. Delete a profile and confirm only its folder is removed.
