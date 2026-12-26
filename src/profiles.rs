@@ -1,12 +1,18 @@
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
 
 const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+const FRIEND_ICON_CACHE_LIMIT: u64 = 256 * 1024;
+static FRIEND_ICON_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 fn validate_avatar(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() as u64 > AVATAR_LIMIT {
@@ -359,13 +365,78 @@ impl Store {
         Ok(validate_avatar(&bytes).is_ok().then_some(bytes))
     }
 
+    pub fn cache_icon(&self, icon: u32, bytes: &[u8]) -> io::Result<()> {
+        validate_avatar(bytes)?;
+        write_atomic(
+            &self
+                .avatar_root()?
+                .join("images")
+                .join(format!("{icon}.png")),
+            bytes,
+        )
+    }
+
+    pub fn friend_icons(&self) -> io::Result<HashMap<(String, String), u32>> {
+        let path = self.avatar_root()?.join("friends.txt");
+        if !path.try_exists()? {
+            return Ok(HashMap::new());
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > FRIEND_ICON_CACHE_LIMIT {
+            return Err(invalid("Invalid favourite icon cache."));
+        }
+        let mut icons = HashMap::new();
+        for line in fs::read_to_string(path)?
+            .lines()
+            .filter(|line| !line.is_empty())
+        {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            if fields.len() != 3 {
+                return Err(invalid("Invalid favourite icon cache."));
+            }
+            let source = validate_name(fields[0])?.to_lowercase();
+            let friend = validate_friend(fields[1])?.to_lowercase();
+            let id = fields[2]
+                .parse::<u32>()
+                .map_err(|_| invalid("Invalid cached friend icon ID."))?;
+            icons.insert((source, friend), id);
+        }
+        Ok(icons)
+    }
+
+    pub fn cache_friend_icons(&self, updates: &HashMap<(String, String), u32>) -> io::Result<()> {
+        // Image downloads can finish on different workers; merge without losing other completions.
+        let _guard = FRIEND_ICON_CACHE_LOCK
+            .lock()
+            .map_err(|_| invalid("Favourite icon cache is unavailable."))?;
+        let mut icons = self.friend_icons()?;
+        for ((source, friend), id) in updates {
+            icons.insert(
+                (
+                    validate_name(source)?.to_lowercase(),
+                    validate_friend(friend)?.to_lowercase(),
+                ),
+                *id,
+            );
+        }
+        let mut lines = icons
+            .into_iter()
+            .map(|((source, friend), id)| format!("{source}\t{friend}\t{id}"))
+            .collect::<Vec<_>>();
+        lines.sort();
+        let bytes = lines.join("\n");
+        if bytes.len() as u64 > FRIEND_ICON_CACHE_LIMIT {
+            return Err(invalid("Favourite icon cache is too large."));
+        }
+        write_atomic(&self.avatar_root()?.join("friends.txt"), bytes.as_bytes())
+    }
+
     pub fn set_avatar(&self, name: &str, icon: u32, bytes: &[u8]) -> io::Result<()> {
         let name = self
             .existing(name)?
             .ok_or_else(|| invalid("Cannot attach an avatar to a missing profile."))?;
-        validate_avatar(bytes)?;
+        self.cache_icon(icon, bytes)?;
         let root = self.avatar_root()?;
-        write_atomic(&root.join("images").join(format!("{icon}.png")), bytes)?;
         write_atomic(
             &root.join(format!("{name}.icon")),
             icon.to_string().as_bytes(),
@@ -862,6 +933,72 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn favourite_icons_survive_restart_outside_session_folders() {
+        let (_temp, store) = setup();
+        let bytes = png(2);
+        assert!(store.friend_icons().unwrap().is_empty());
+        store.cache_icon(29, &bytes).unwrap();
+        let icons = HashMap::from([
+            (("Main".into(), "Friend".into()), 29),
+            (("Other".into(), "Friend".into()), 5027),
+        ]);
+        store.cache_friend_icons(&icons).unwrap();
+        let reopened = Store::new(store.root.clone(), store.active.clone());
+        let loaded = reopened.friend_icons().unwrap();
+        assert_eq!(loaded.get(&("main".into(), "friend".into())), Some(&29));
+        assert_eq!(loaded.get(&("other".into(), "friend".into())), Some(&5027));
+        assert_eq!(reopened.cached_icon(29).unwrap(), Some(bytes.clone()));
+        assert!(reopened.cached_icon(5027).unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(store.active.join("nested/session")).unwrap(),
+            "fixture-a"
+        );
+        assert!(!store.root.exists());
+        assert!(store.cache_icon(29, b"invalid PNG").is_err());
+        assert_eq!(store.cached_icon(29).unwrap(), Some(bytes));
+    }
+
+    #[test]
+    fn favourite_icon_cache_merges_concurrent_download_completions() {
+        let (_temp, store) = setup();
+        std::thread::scope(|scope| {
+            for (friend, id) in [("First", 29), ("Second", 5027)] {
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .cache_friend_icons(&HashMap::from([(("Main".into(), friend.into()), id)]))
+                        .unwrap();
+                });
+            }
+        });
+        let icons = store.friend_icons().unwrap();
+        assert_eq!(icons.len(), 2);
+        assert_eq!(icons.get(&("main".into(), "first".into())), Some(&29));
+        assert_eq!(icons.get(&("main".into(), "second".into())), Some(&5027));
+    }
+
+    #[test]
+    fn favourite_icon_cache_validates_names_and_preserves_good_data() {
+        let (_temp, store) = setup();
+        let good = HashMap::from([(("Main".into(), "Friend".into()), 29)]);
+        store.cache_friend_icons(&good).unwrap();
+        let path = store.avatar_root().unwrap().join("friends.txt");
+        let before = fs::read(&path).unwrap();
+        for (source, friend) in [("../outside", "Friend"), ("Main", "Friend\nOther")] {
+            assert!(
+                store
+                    .cache_friend_icons(&HashMap::from([((source.into(), friend.into()), 99)]))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        fs::write(&path, "main\tfriend\t4294967296").unwrap();
+        assert!(store.friend_icons().is_err());
+        fs::write(&path, vec![b'x'; FRIEND_ICON_CACHE_LIMIT as usize + 1]).unwrap();
+        assert!(store.friend_icons().is_err());
     }
 
     #[test]

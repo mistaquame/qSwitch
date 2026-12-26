@@ -39,6 +39,12 @@ the lookup or download is unavailable, the session operation still completes and
 qSwitch uses a cached icon or numbered placeholder. An overwritten profile does not keep the
 previous account's icon when the new account's icon cannot be obtained.
 
+Favourite summoner icons are also cached across restarts. Source-account/name
+mappings live in `qSwitch/Avatars/friends.txt`, with shared PNGs in
+`qSwitch/Avatars/images`. Startup restores cached icons before enabling launches;
+accounts with complete icons need no friend-icon API requests. A tracked League
+launch fills missing icons from its friend list, including offline friends.
+
 Avatar metadata and images live under `qSwitch/Avatars` next to `Profiles` in
 Roaming AppData, and are never copied into Riot's `Data` directory. Only a numeric
 icon ID is sent to the public image CDN. The temporary local API password is

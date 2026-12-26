@@ -3,3 +3,4 @@ Profiles/
 fixtures/
 *.log
 .codebase-memory/
+__pycache__/

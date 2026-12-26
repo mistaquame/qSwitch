@@ -1051,6 +1051,21 @@ fn hud_label(text: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
         .child(text.into())
 }
 
+fn decode_friend_icon(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    reader.limits(limits);
+    let mut data = reader.decode().ok()?.into_rgba8();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(data)])))
+}
+
 fn decode_role_icon(bytes: &[u8]) -> Arc<RenderImage> {
     let mut data = image::load_from_memory(bytes)
         .expect("embedded role icon should decode")
@@ -1349,6 +1364,19 @@ fn favourite_presence(
     matches.next().is_none().then_some(friend.online)
 }
 
+fn favourite_presence_or_retained(
+    favourite: &Favourite,
+    active: Option<&str>,
+    chat_profile: Option<&str>,
+    roster: &chat::Roster,
+    retained: Option<(&str, &chat::Roster)>,
+) -> Option<bool> {
+    favourite_presence(favourite, active, chat_profile, roster).or_else(|| {
+        let (profile, roster) = retained?;
+        favourite_presence(favourite, active, Some(profile), roster)
+    })
+}
+
 fn favourite_join(
     favourite: &Favourite,
     roster: &chat::Roster,
@@ -1463,6 +1491,7 @@ pub struct Switcher {
     chat_generation: u64,
     friend_filter: Entity<TextInput>,
     roster: chat::Roster,
+    retained_roster: Option<(String, chat::Roster)>,
     queue_prompt: Option<QueuePrompt>,
     pending: Option<(Operation, String)>,
     update: Option<AvailableUpdate>,
@@ -1575,6 +1604,7 @@ impl Switcher {
             chat_generation: 0,
             friend_filter,
             roster: chat::Roster::default(),
+            retained_roster: None,
             queue_prompt: None,
             pending: None,
             update: None,
@@ -1687,6 +1717,12 @@ impl Switcher {
         let changed = roster.status != self.roster.status || roster.friends != self.roster.friends;
         if changed {
             self.roster = roster;
+            if matches!(
+                self.roster.status,
+                Some(chat::Status::Ready | chat::Status::Failed)
+            ) {
+                self.retained_roster = None;
+            }
             self.load_friend_icons(cx);
             if self.favourites_open {
                 self.status = self.friend_status();
@@ -1726,11 +1762,16 @@ impl Switcher {
             let Some(id) = friend.icon_id else {
                 continue;
             };
-            self.friend_icons
+            let previous = self
+                .friend_icons
                 .insert((profile.to_lowercase(), friend.name.to_lowercase()), id);
-            missing.push(id);
+            if previous != Some(id) || !self.icon_images.contains_key(&id) {
+                missing.push(id);
+            }
         }
-        self.load_icon_images(missing, cx);
+        if !missing.is_empty() {
+            self.load_icon_images(missing, cx);
+        }
     }
 
     fn load_icon_images(&mut self, mut missing: Vec<u32>, cx: &mut Context<Self>) {
@@ -1743,32 +1784,34 @@ impl Switcher {
             }
         });
         if missing.is_empty() {
+            self.save_friend_icon_mappings(cx);
             return;
         }
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
-            missing
+            let mut cache_error = None;
+            let images = missing
                 .into_iter()
                 .map(|id| {
-                    let bytes = store
+                    let cached = store
                         .as_ref()
-                        .and_then(|store| store.cached_icon(id).ok().flatten())
-                        .or_else(|| riot::download_icon(id).ok());
-                    let image = bytes
-                        .and_then(|bytes| image::load_from_memory(&bytes).ok())
-                        .map(|image| {
-                            let mut data = image.into_rgba8();
-                            for pixel in data.as_chunks_mut::<4>().0 {
-                                pixel.swap(0, 2);
-                            }
-                            Arc::new(RenderImage::new([image::Frame::new(data)]))
-                        });
-                    (id, image)
+                        .and_then(|store| store.cached_icon(id).ok().flatten());
+                    let bytes = cached.or_else(|| {
+                        let bytes = riot::download_icon(id).ok()?;
+                        if let Some(store) = &store
+                            && let Err(error) = store.cache_icon(id, &bytes)
+                        {
+                            cache_error = Some(error.to_string());
+                        }
+                        Some(bytes)
+                    });
+                    (id, bytes.as_deref().and_then(decode_friend_icon))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (images, cache_error)
         });
         cx.spawn(async move |entity, cx| {
-            let images = task.await;
+            let (images, cache_error) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 for (id, image) in images {
                     if image.is_some() {
@@ -1777,8 +1820,46 @@ impl Switcher {
                         view.icon_images.remove(&id);
                     }
                 }
+                if let Some(error) = cache_error {
+                    view.error = true;
+                    view.status = format!("Could not cache favourite icon images: {error}");
+                }
+                view.save_friend_icon_mappings(cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn save_friend_icon_mappings(&self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let icons = self
+            .friend_icons
+            .iter()
+            .filter(|(_, id)| {
+                self.icon_images
+                    .get(id)
+                    .is_some_and(|image| image.is_some())
+            })
+            .map(|(key, id)| (key.clone(), *id))
+            .collect::<HashMap<_, _>>();
+        if icons.is_empty() {
+            return;
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { store.cache_friend_icons(&icons) });
+        cx.spawn(async move |entity, cx| {
+            if let Err(error) = task.await {
+                log::warn!("friends.icon_cache.save.failed error={error}");
+                let _ = entity.update(cx, |view, cx| {
+                    view.error = true;
+                    view.status = format!("Could not cache favourite icon mappings: {error}");
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -2016,6 +2097,20 @@ impl Switcher {
             return;
         };
         self.busy = true;
+        self.retained_roster = match &operation {
+            Some(Operation::Launch { name, .. })
+                if self.roster.status == Some(chat::Status::Ready)
+                    && self
+                        .chat_profile
+                        .as_deref()
+                        .is_some_and(|profile| profile.eq_ignore_ascii_case(name)) =>
+            {
+                self.chat_profile
+                    .clone()
+                    .map(|profile| (profile, self.roster.clone()))
+            }
+            _ => None,
+        };
         self.stop_chat();
         self.roster = chat::Roster::default();
         log::debug!(
@@ -2173,6 +2268,30 @@ impl Switcher {
             } else {
                 (None, None)
             };
+            let mut cached_friend_icons = HashMap::new();
+            let mut cached_friend_images = HashMap::new();
+            if detect_resume {
+                match store.friend_icons() {
+                    Ok(icons) => {
+                        for id in icons.values() {
+                            if cached_friend_images.contains_key(id) {
+                                continue;
+                            }
+                            if let Some(image) = store
+                                .cached_icon(*id)
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                .and_then(decode_friend_icon)
+                            {
+                                cached_friend_images.insert(*id, Some(image));
+                            }
+                        }
+                        cached_friend_icons = icons;
+                    }
+                    Err(error) => log::warn!("friends.icon_cache.load.failed error={error}"),
+                }
+            }
             let list = store.list();
             let active = store.active_profile().ok().flatten();
             let mut avatars = HashMap::new();
@@ -2229,6 +2348,7 @@ impl Switcher {
                 notes,
                 resume,
                 friend_icons,
+                (cached_friend_icons, cached_friend_images),
             )
         });
         cx.spawn(async move |entity, cx| {
@@ -2242,12 +2362,15 @@ impl Switcher {
                 notes,
                 (resume, warning),
                 friend_icons,
+                (cached_friend_icons, cached_friend_images),
             ) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 let succeeded = result.is_ok();
                 view.busy = false;
                 view.close_warning = false;
                 view.active_profile = active;
+                view.friend_icons.extend(cached_friend_icons);
+                view.icon_images.extend(cached_friend_images);
                 if let Some(
                     Operation::Launch {
                         name,
@@ -2385,6 +2508,13 @@ impl Switcher {
                 );
                 self.error = false;
                 self.status = format!("Active account is now {name}.");
+                if self
+                    .retained_roster
+                    .as_ref()
+                    .is_some_and(|(profile, _)| !profile.eq_ignore_ascii_case(name))
+                {
+                    self.retained_roster = None;
+                }
                 self.sync_chat(cx);
             }
             Err(error) => {
@@ -3557,11 +3687,14 @@ impl Switcher {
         }
         for (index, favourite) in self.favourites.iter().enumerate() {
             let name = &favourite.name;
-            let presence = favourite_presence(
+            let presence = favourite_presence_or_retained(
                 favourite,
                 self.active_profile.as_deref(),
                 self.chat_profile.as_deref(),
                 &self.roster,
+                self.retained_roster
+                    .as_ref()
+                    .map(|(profile, roster)| (profile.as_str(), roster)),
             );
             let presence_label = match presence {
                 Some(true) => "Online",
@@ -5107,6 +5240,61 @@ mod tests {
         assert_eq!(
             favourite_presence(&favourite, Some("Source"), Some("Source"), &roster),
             None
+        );
+    }
+
+    #[test]
+    fn favourite_background_keeps_pre_launch_status_only_for_same_account() {
+        let favourite = Favourite {
+            name: "Friend".into(),
+            profile: Some("Source".into()),
+        };
+        let retained = chat::Roster {
+            status: Some(chat::Status::Ready),
+            friends: vec![chat::Friend {
+                name: "Friend".into(),
+                online: false,
+                ..Default::default()
+            }],
+        };
+        let empty = chat::Roster::default();
+        assert_eq!(
+            favourite_presence_or_retained(
+                &favourite,
+                Some("Source"),
+                None,
+                &empty,
+                Some(("Source", &retained)),
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            favourite_presence_or_retained(
+                &favourite,
+                Some("Other"),
+                None,
+                &empty,
+                Some(("Source", &retained)),
+            ),
+            None
+        );
+        let live = chat::Roster {
+            status: Some(chat::Status::Ready),
+            friends: vec![chat::Friend {
+                name: "Friend".into(),
+                online: true,
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            favourite_presence_or_retained(
+                &favourite,
+                Some("Source"),
+                Some("Source"),
+                &live,
+                Some(("Source", &retained)),
+            ),
+            Some(true)
         );
     }
 
