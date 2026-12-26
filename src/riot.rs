@@ -1,10 +1,11 @@
-use crate::profiles::{Store, remove_tree};
+use crate::profiles::{Store, remove_tree, retry};
 use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -17,6 +18,8 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Networking::WinHttp::*,
+        Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
         System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
     },
@@ -75,11 +78,29 @@ const LEAGUE_FRIENDS: &str = "/lol-chat/v1/friends";
 const ICON_HOST: &str = "ddragon.leagueoflegends.com";
 const UPDATE_HOST: &str = "api.github.com";
 const UPDATE_PATH: &str = "/repos/mistaquame/qSwitch/releases/latest";
+const RELEASE_HOST: &str = "github.com";
+const RELEASE_REPO: &str = "/mistaquame/qSwitch/releases";
+const UPDATE_ASSET: &str = "qswitch.exe";
+const MAX_UPDATE_BYTES: usize = 64 * 1024 * 1024;
+pub const UPDATED_FROM_ARG: &str = "--updated-from";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvailableUpdate {
     pub version: String,
     pub url: String,
+    asset: Option<UpdateAsset>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpdateAsset {
+    size: usize,
+    sha256: [u8; 32],
+}
+
+impl AvailableUpdate {
+    pub fn can_install(&self) -> bool {
+        !cfg!(debug_assertions) && self.asset.is_some()
+    }
 }
 
 struct HttpHandle(*mut std::ffi::c_void);
@@ -145,8 +166,17 @@ fn http_request(
     local_password: Option<&str>,
     limit: usize,
 ) -> io::Result<Vec<u8>> {
-    let (status, bytes) =
-        http_request_status(method, host, port, path, body, local_password, &[], limit)?;
+    let (status, bytes) = http_request_status(
+        method,
+        host,
+        port,
+        path,
+        body,
+        local_password,
+        &[],
+        limit,
+        false,
+    )?;
     if !(200..300).contains(&status) {
         return Err(io::Error::other(format!(
             "HTTP request returned HTTP {status}."
@@ -162,7 +192,7 @@ pub(crate) fn https_get_status(
     headers: &[(String, String)],
     limit: usize,
 ) -> io::Result<(u32, Vec<u8>)> {
-    http_request_status("GET", host, port, path, None, None, headers, limit)
+    http_request_status("GET", host, port, path, None, None, headers, limit, false)
 }
 
 pub(crate) fn https_post_status(
@@ -173,7 +203,17 @@ pub(crate) fn https_post_status(
     headers: &[(String, String)],
     limit: usize,
 ) -> io::Result<(u32, Vec<u8>)> {
-    http_request_status("POST", host, port, path, Some(body), None, headers, limit)
+    http_request_status(
+        "POST",
+        host,
+        port,
+        path,
+        Some(body),
+        None,
+        headers,
+        limit,
+        false,
+    )
 }
 
 /// Builds the WinHTTP user agent and header block; caller values override JSON default.
@@ -219,7 +259,13 @@ fn http_request_status(
     local_password: Option<&str>,
     extra_headers: &[(String, String)],
     limit: usize,
+    release_download: bool,
 ) -> io::Result<(u32, Vec<u8>)> {
+    if release_download && (local_password.is_some() || !extra_headers.is_empty()) {
+        return Err(io::Error::other(
+            "Release downloads cannot carry credentials or headers.",
+        ));
+    }
     if local_password.is_some() && host != "127.0.0.1" {
         return Err(io::Error::other(
             "Local API credentials must stay on loopback.",
@@ -251,7 +297,11 @@ fn http_request_status(
             std::ptr::null(),
             0,
         ))?;
-        check(WinHttpSetTimeouts(session.0, 1000, 1000, 2000, 2000))?;
+        if release_download {
+            check(WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000))?;
+        } else {
+            check(WinHttpSetTimeouts(session.0, 1000, 1000, 2000, 2000))?;
+        }
         let connection = HttpHandle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
         let request = HttpHandle::new(WinHttpOpenRequest(
             connection.0,
@@ -262,7 +312,11 @@ fn http_request_status(
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
         ))?;
-        let redirects: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let redirects = if release_download {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        };
         check(WinHttpSetOption(
             request.0,
             WINHTTP_OPTION_REDIRECT_POLICY,
@@ -270,7 +324,11 @@ fn http_request_status(
             4,
         ))?;
         let disable: u32 = WINHTTP_DISABLE_COOKIES
-            | WINHTTP_DISABLE_REDIRECTS
+            | if release_download {
+                0
+            } else {
+                WINHTTP_DISABLE_REDIRECTS
+            }
             | if local_password.is_none() {
                 WINHTTP_DISABLE_AUTHENTICATION
             } else {
@@ -323,7 +381,7 @@ fn http_request_status(
             &mut size,
             std::ptr::null_mut(),
         ))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(if release_download { 120 } else { 5 });
         let mut bytes = vec![];
         loop {
             if Instant::now() >= deadline {
@@ -1083,6 +1141,7 @@ fn join_league_friend(name: &str, target: &LeagueJoin, stop: &AtomicBool) -> io:
                         Some(&api.password),
                         &[],
                         64 * 1024,
+                        false,
                     ) {
                         Ok((status, _)) if (200..300).contains(&status) => {
                             requested = true;
@@ -1142,10 +1201,30 @@ fn newer_version(latest: &str, current: &str) -> Option<String> {
     }
 }
 
-fn valid_release_url(url: &str) -> bool {
-    url.starts_with("https://github.com/mistaquame/qSwitch/releases/")
-        && url.len() <= 512
-        && url.bytes().all(|b| b.is_ascii_graphic())
+fn release_asset_path(version: &str) -> String {
+    format!("{RELEASE_REPO}/download/{version}/{UPDATE_ASSET}")
+}
+
+fn release_asset(value: &serde_json::Value, version: &str) -> Option<UpdateAsset> {
+    let url = format!("https://{RELEASE_HOST}{}", release_asset_path(version));
+    let asset = value.get("assets")?.as_array()?.iter().find(|asset| {
+        asset.get("name").and_then(|v| v.as_str()) == Some(UPDATE_ASSET)
+            && asset.get("state").and_then(|v| v.as_str()) == Some("uploaded")
+            && asset.get("browser_download_url").and_then(|v| v.as_str()) == Some(url.as_str())
+    })?;
+    let size = usize::try_from(asset.get("size")?.as_u64()?).ok()?;
+    if !(1..=MAX_UPDATE_BYTES).contains(&size) {
+        return None;
+    }
+    let digest = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut sha256 = [0; 32];
+    for (index, byte) in sha256.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(UpdateAsset { size, sha256 })
 }
 
 fn parse_latest_release(
@@ -1154,6 +1233,12 @@ fn parse_latest_release(
 ) -> io::Result<Option<AvailableUpdate>> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| io::Error::other("Invalid release metadata."))?;
+    if ["draft", "prerelease"]
+        .iter()
+        .any(|key| value.get(key).and_then(|v| v.as_bool()) == Some(true))
+    {
+        return Ok(None);
+    }
     let tag = value
         .get("tag_name")
         .and_then(|value| value.as_str())
@@ -1165,10 +1250,11 @@ fn parse_latest_release(
         .get("html_url")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    if !valid_release_url(url) {
+    if url != format!("https://{RELEASE_HOST}{RELEASE_REPO}/tag/{version}") {
         return Err(io::Error::other("Unsupported release link."));
     }
     Ok(Some(AvailableUpdate {
+        asset: release_asset(&value, &version),
         version,
         url: url.to_owned(),
     }))
@@ -1177,6 +1263,186 @@ fn parse_latest_release(
 pub fn check_for_update() -> io::Result<Option<AvailableUpdate>> {
     let bytes = http_get(UPDATE_HOST, 443, UPDATE_PATH, None, 256 * 1024)?;
     parse_latest_release(&bytes, env!("CARGO_PKG_VERSION"))
+}
+
+fn verify_update(bytes: &[u8], asset: &UpdateAsset) -> io::Result<()> {
+    if bytes.len() != asset.size {
+        return Err(io::Error::other("The update download is incomplete."));
+    }
+    let mut hash = [0; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            hash.as_mut_ptr(),
+            hash.len() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "Could not verify the update (0x{status:08x})."
+        )));
+    }
+    if hash != asset.sha256 {
+        return Err(io::Error::other(
+            "The downloaded update failed its SHA-256 check.",
+        ));
+    }
+    Ok(())
+}
+
+fn require_idle_for_update() -> io::Result<()> {
+    if !processes(&[
+        Product::League.process(),
+        Product::Tft.process(),
+        Product::Valorant.process(),
+        "League of Legends",
+    ])?
+    .is_empty()
+    {
+        return Err(io::Error::other(
+            "Close the running game before updating qSwitch.",
+        ));
+    }
+    Ok(())
+}
+
+fn update_directory(exe: &Path, parent_pid: u32) -> PathBuf {
+    exe.with_file_name(format!(".qswitch-update-{parent_pid}"))
+}
+
+fn replace_executable(
+    exe: &Path,
+    parent_pid: u32,
+    bytes: &[u8],
+    restart: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let staging = update_directory(exe, parent_pid);
+    fs::create_dir(&staging)?;
+    let new = staging.join(UPDATE_ASSET);
+    let old = staging.join("previous.exe");
+    let prepared = (|| {
+        let mut file = fs::File::create_new(&new)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Windows lets us rename the running image, then the new process removes it after exit.
+        retry(|| fs::rename(exe, &old))
+    })();
+    let result = prepared.and_then(|()| {
+        let installed = retry(|| fs::rename(&new, exe)).and_then(|()| restart(exe));
+        if let Err(error) = installed {
+            if let Err(rollback) = retry(|| fs::rename(&old, exe)) {
+                return Err(io::Error::other(format!(
+                    "Update failed: {error}. Restore the previous executable at {} ({rollback}).",
+                    old.display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&new);
+        let _ = fs::remove_dir(&staging);
+    }
+    result
+}
+
+fn download_update(update: &AvailableUpdate) -> io::Result<Vec<u8>> {
+    let asset = update
+        .asset
+        .as_ref()
+        .ok_or_else(|| io::Error::other("A verified update is not available for this build."))?;
+    let (status, bytes) = http_request_status(
+        "GET",
+        RELEASE_HOST,
+        443,
+        &release_asset_path(&update.version),
+        None,
+        None,
+        &[],
+        asset.size,
+        true,
+    )?;
+    if status != 200 {
+        return Err(io::Error::other(format!(
+            "Update download returned HTTP {status}."
+        )));
+    }
+    verify_update(&bytes, asset)?;
+    Ok(bytes)
+}
+
+pub fn install_update(update: &AvailableUpdate) -> io::Result<()> {
+    if !update.can_install() {
+        return Err(io::Error::other(
+            "A verified update is not available for this build.",
+        ));
+    }
+    require_idle_for_update()?;
+    let bytes = download_update(update)?;
+    require_idle_for_update()?;
+
+    let exe = std::env::current_exe()?;
+    let parent_pid = std::process::id();
+    replace_executable(&exe, parent_pid, &bytes, |exe| {
+        Command::new(exe)
+            .arg(UPDATED_FROM_ARG)
+            .arg(parent_pid.to_string())
+            .spawn()?;
+        Ok(())
+    })
+}
+
+pub fn wait_for_update_parent(parent_pid: u32) -> io::Result<()> {
+    if parent_pid == 0 || parent_pid == std::process::id() {
+        return Err(io::Error::other("Invalid qSwitch update process."));
+    }
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let process = Handle(raw);
+    match unsafe { WaitForSingleObject(process.0, 15_000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "The previous qSwitch process is still running.",
+        )),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn remove_previous_executable(exe: &Path, parent_pid: u32) -> io::Result<()> {
+    let staging = update_directory(exe, parent_pid);
+    let metadata = fs::symlink_metadata(&staging)?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("Invalid qSwitch update folder."));
+    }
+    retry(|| match fs::remove_file(staging.join("previous.exe")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    })?;
+    fs::remove_dir(staging)
+}
+
+pub fn finish_update(parent_pid: u32) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    remove_previous_executable(&exe, parent_pid).map_err(|error| {
+        io::Error::other(format!(
+            "qSwitch updated, but could not clean up the previous executable in {}: {error}",
+            update_directory(&exe, parent_pid).display()
+        ))
+    })
 }
 
 pub const INSTALL_HOSTS_ARG: &str = "--install-hosts-entry";
@@ -2469,6 +2735,7 @@ mod tests {
             Some(AvailableUpdate {
                 version: "v0.2.0".into(),
                 url: "https://github.com/mistaquame/qSwitch/releases/tag/v0.2.0".into(),
+                asset: None,
             })
         );
         assert_eq!(parse_latest_release(body, "0.2.0").unwrap(), None);
@@ -2492,6 +2759,61 @@ mod tests {
             .is_err()
         );
         assert!(parse_latest_release(b"not json", "0.1.0").is_err());
+    }
+
+    #[test]
+    fn update_requires_the_matching_github_asset_and_hash() {
+        let version = "v0.4.3";
+        let url = format!("https://{RELEASE_HOST}{}", release_asset_path(version));
+        let mut release = serde_json::json!({
+            "tag_name": version,
+            "html_url": format!("https://{RELEASE_HOST}{RELEASE_REPO}/tag/{version}"),
+            "assets": [{
+                "name": UPDATE_ASSET,
+                "state": "uploaded",
+                "browser_download_url": url,
+                "size": 3,
+                "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            }],
+        });
+        let asset = release_asset(&release, version).unwrap();
+        assert!(verify_update(b"abc", &asset).is_ok());
+        assert!(verify_update(b"abd", &asset).is_err());
+        assert!(verify_update(b"ab", &asset).is_err());
+        assert!(release_asset(&release, "v0.4.4").is_none());
+        release["assets"][0]["size"] = (MAX_UPDATE_BYTES + 1).into();
+        assert!(release_asset(&release, version).is_none());
+        release["assets"][0]["size"] = 3.into();
+        release["assets"][0]["digest"] = "sha256:unverified".into();
+        assert!(release_asset(&release, version).is_none());
+        release["prerelease"] = true.into();
+        assert_eq!(
+            parse_latest_release(&serde_json::to_vec(&release).unwrap(), "0.4.2").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn update_restores_previous_executable_on_restart_failure_and_removes_it_on_success() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("portable.exe");
+        let pid = 123;
+        let staging = update_directory(&exe, pid);
+        fs::write(&exe, b"old app").unwrap();
+
+        let failed = replace_executable(&exe, pid, b"new app", |path| {
+            assert_eq!(fs::read(path).unwrap(), b"new app");
+            Err(io::Error::other("restart rejected"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "restart rejected");
+        assert_eq!(fs::read(&exe).unwrap(), b"old app");
+        assert!(!staging.exists());
+
+        replace_executable(&exe, pid, b"new app", |_| Ok(())).unwrap();
+        assert_eq!(fs::read(staging.join("previous.exe")).unwrap(), b"old app");
+        remove_previous_executable(&exe, pid).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new app");
+        assert!(!staging.exists());
     }
 
     #[test]

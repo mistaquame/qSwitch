@@ -3,6 +3,7 @@
 A native Windows app for saving Riot Client logins and launching League of Legends, Teamfight Tactics, or Valorant under a saved account.
 
 Download `qswitch.exe` from [GitHub Releases](https://github.com/mistaquame/qSwitch/releases/latest).
+When a new version is available, choose **Update and restart** in the app.
 
 ## Quick start
 

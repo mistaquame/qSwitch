@@ -732,7 +732,7 @@ enum UiAction {
     ToggleAppearOffline,
     Confirm,
     Cancel,
-    OpenRelease,
+    OpenUpdate,
     DismissUpdate,
 }
 
@@ -1538,6 +1538,7 @@ pub struct Switcher {
     queue_prompt: Option<QueuePrompt>,
     pending: Option<(Operation, String)>,
     update: Option<AvailableUpdate>,
+    updating: bool,
     busy: bool,
     close_warning: bool,
     active_launch: Option<(String, Product)>,
@@ -1651,6 +1652,7 @@ impl Switcher {
             queue_prompt: None,
             pending: None,
             update: None,
+            updating: false,
             busy: false,
             close_warning: false,
             active_launch: None,
@@ -1684,7 +1686,11 @@ impl Switcher {
         if self.busy {
             log::info!("ui.close.blocked reason=operation_in_progress");
             self.close_warning = true;
-            self.status = "Keep qSwitch open until the operation and session backup finish. Close the game first if it is running.".into();
+            self.status = if self.updating {
+                "Keep qSwitch open until the update finishes."
+            } else {
+                "Keep qSwitch open until the operation and session backup finish. Close the game first if it is running."
+            }.into();
             cx.notify();
             false
         } else {
@@ -1983,6 +1989,61 @@ impl Switcher {
             }
             Ok(None) => log::debug!("update.check.current"),
             Err(error) => log::debug!("update.check.failed error={error}"),
+        })
+        .detach();
+    }
+
+    fn update_actions_enabled(&self) -> bool {
+        !self.busy
+            && self.active_launch.is_none()
+            && self.pending.is_none()
+            && self.note_edit.is_none()
+            && self.queue_prompt.is_none()
+            && !self.favourites_open
+            && self.add_step == AddAccountStep::Closed
+    }
+
+    fn open_update(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.update.clone() else {
+            return;
+        };
+        if !update.can_install() {
+            (self.status, self.error) = match riot::open_url(&update.url) {
+                Ok(()) => (
+                    format!("Opened the release page for {}.", update.version),
+                    false,
+                ),
+                Err(error) => (format!("Could not open the release page: {error}"), true),
+            };
+            return;
+        }
+
+        self.busy = true;
+        self.updating = true;
+        self.error = false;
+        self.status = format!(
+            "Downloading qSwitch {}. The app will restart after updating.",
+            update.version
+        );
+        self.stop_chat();
+        let task = cx
+            .background_executor()
+            .spawn(async move { riot::install_update(&update) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |view, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    log::error!("update.install.failed error={error}");
+                    view.updating = false;
+                    view.busy = false;
+                    view.error = true;
+                    view.close_warning = false;
+                    view.status = format!("Could not update qSwitch: {error}");
+                    view.sync_chat(cx);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2703,18 +2764,19 @@ impl Switcher {
                 UiAction::ToggleAppearOffline => "toggle_appear_offline",
                 UiAction::Confirm => "confirm",
                 UiAction::Cancel => "cancel",
-                UiAction::OpenRelease => "open_release",
+                UiAction::OpenUpdate => "open_update",
                 UiAction::DismissUpdate => "dismiss_update",
             },
             self.add_step,
             self.busy,
             self.pending.is_some()
         );
-        if self
-            .queue_prompt
-            .as_ref()
-            .and_then(|prompt| prompt.role_picker)
-            .is_some_and(|picker| picker.target == RolePickerTarget::DismissDialog)
+        if self.updating
+            || self
+                .queue_prompt
+                .as_ref()
+                .and_then(|prompt| prompt.role_picker)
+                .is_some_and(|picker| picker.target == RolePickerTarget::DismissDialog)
             || (self.busy
                 && !matches!(
                     action,
@@ -3134,23 +3196,7 @@ impl Switcher {
             {
                 self.toggle_appear_offline(cx);
             }
-            UiAction::OpenRelease => {
-                if let Some(update) = self.update.clone() {
-                    log::info!("update.open version={}", update.version);
-                    match riot::open_url(&update.url) {
-                        Ok(()) => {
-                            self.error = false;
-                            self.status =
-                                format!("Opened the release page for {}.", update.version);
-                        }
-                        Err(error) => {
-                            log::error!("update.open.failed error={error}");
-                            self.error = true;
-                            self.status = format!("Could not open the release page: {error}");
-                        }
-                    }
-                }
-            }
+            UiAction::OpenUpdate if self.update_actions_enabled() => self.open_update(cx),
             UiAction::DismissUpdate => {
                 self.update = None;
                 log::info!("update.dismissed");
@@ -4007,10 +4053,14 @@ impl Switcher {
                     .flex_shrink_0()
                     .child(self.button(
                         "update-open",
-                        "OPEN RELEASE",
+                        if update.can_install() {
+                            "UPDATE AND RESTART"
+                        } else {
+                            "OPEN RELEASE"
+                        },
                         Some(Icon::ArrowRight),
                         ButtonKind::Primary,
-                        UiAction::OpenRelease,
+                        UiAction::OpenUpdate,
                         enabled,
                         None,
                         t,
@@ -4967,11 +5017,7 @@ impl Render for Switcher {
             && self.queue_prompt.is_none()
             && self.add_step == AddAccountStep::Closed
             && self.store.is_some();
-        let update_actions = !self.busy
-            && self.pending.is_none()
-            && self.note_edit.is_none()
-            && self.queue_prompt.is_none()
-            && self.add_step == AddAccountStep::Closed;
+        let update_actions = self.update_actions_enabled();
         let update_banner = self
             .update
             .as_ref()
@@ -5224,7 +5270,7 @@ impl Render for Switcher {
     }
 }
 
-pub fn open(cx: &mut App) {
+pub fn open(cx: &mut App, updated_from: Option<u32>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
@@ -5281,8 +5327,18 @@ pub fn open(cx: &mut App) {
         },
         |window, cx| cx.new(|cx| Switcher::new(window, cx)),
     );
-    cx.spawn(async move |cx| {
-        if let Err(error) = opening.await {
+    cx.spawn(async move |cx| match opening.await {
+        Ok(_) => {
+            if let Some(pid) = updated_from {
+                let cleanup = cx
+                    .background_executor()
+                    .spawn(async move { riot::finish_update(pid) });
+                if let Err(error) = cleanup.await {
+                    riot::show_error(&error.to_string());
+                }
+            }
+        }
+        Err(error) => {
             riot::show_error(&format!("Could not open qSwitch: {error}"));
             cx.update(|cx| cx.quit());
         }

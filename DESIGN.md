@@ -161,7 +161,7 @@ Scale observed on the site:
 
 ### Update banner
 - Only when a newer GitHub release exists: a full-width strip directly under the eyebrow bar (`bg-sunken`, bottom `1px line`, `40px` horizontal padding, `12px` vertical). An `8px` `accent-ink` square leads a flex text block with the HUD label `UPDATE AVAILABLE · vX.Y.Z` in `accent-ink` and one Inter `14px` `muted` sentence (`A newer qSwitch release is available. You are running vA.B.C.`).
-- Right-aligned action cluster: primary **OPEN RELEASE** (`arrow-right` icon) and outline **LATER**. Both are disabled while a dialog or operation is active; the banner is non-modal and can be dismissed. It carries `Role::Banner` and an accessible label naming the version.
+- Right-aligned action cluster: primary **UPDATE AND RESTART** (`arrow-right` icon) and outline **LATER**. **OPEN RELEASE** replaces the primary action in dev builds or when the release lacks a verifiable executable. Both actions are disabled while a dialog, game launch, backup or operation is active. The status bar shows when a download is in progress and reports failures. The banner carries `Role::Banner` and an accessible label naming the version.
 
 ### Navigation / title strip
 - qSwitch's `48px` strip: logo mark, `qSwitch` wordmark, hairline divider, `RIOT ACCOUNT PROFILES` HUD label, saved count (`NO ALTER EGOS` or `03 ALTER EGOS`), then full-height `48×48px` Minimize / Maximize-Restore / Close cells separated by `1px line` borders. The left area is the window drag region with native snap-layout hit testing; window buttons remain reachable by click, Enter and Space.

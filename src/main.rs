@@ -9,10 +9,9 @@ mod riot;
 mod ui;
 
 fn main() {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg.to_str() == Some(riot::INSTALL_HOSTS_ARG))
-    {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref().and_then(|arg| arg.to_str()) == Some(riot::INSTALL_HOSTS_ARG) {
         let code = match riot::install_localhost_hosts_entry() {
             Ok(()) => 0,
             Err(error) => {
@@ -23,6 +22,22 @@ fn main() {
         };
         std::process::exit(code);
     }
+    let updated_from =
+        if first.as_deref().and_then(|arg| arg.to_str()) == Some(riot::UPDATED_FROM_ARG) {
+            let Some(pid) = args.next().and_then(|arg| arg.to_str()?.parse().ok()) else {
+                riot::show_error("Missing qSwitch update process.");
+                return;
+            };
+            if let Err(error) = riot::wait_for_update_parent(pid) {
+                riot::show_error(&format!(
+                    "Could not restart qSwitch after updating: {error}"
+                ));
+                return;
+            }
+            Some(pid)
+        } else {
+            None
+        };
     let _instance = match riot::single_instance() {
         Ok(instance) => instance,
         Err(error) => {
@@ -43,6 +58,6 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
-    gpui_platform::application().run(ui::open);
+    gpui_platform::application().run(move |cx| ui::open(cx, updated_from));
     log::info!("app.stop");
 }
