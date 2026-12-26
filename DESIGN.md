@@ -181,6 +181,7 @@ Scale observed on the site:
 
 - Hover inversions, status changes and row rule changes apply immediately; there are no interpolated hover transitions in the current GPUI build.
 - Dialogs fade in with `opacity 0→1` over `160ms` ease-in-out using GPUI's `with_animation`. GPUI automatically renders a single static frame when reduced motion is enabled (`App::reduce_motion`), so the dialog still appears without animating.
+- The League role picker grows from zero height to `60px` over `200ms` with cubic Bézier ease-out, using control points `(1/3, 1)` and `(2/3, 1)`. It reveals the `48px` role choices and `12px` gap beneath them. Picking a role or clicking its selector again collapses and fades the row along the reverse curve. Escape or a click outside collapses the expanded row before dismissing the dialog. Switching selectors while the picker is open keeps the row expanded. Reduced motion applies each change immediately.
 - **Reduced motion**: honor Windows "Show animations" off; disable transforms and nonessential animation, keep only state changes. The particle layer is not created when reduced motion is enabled; test any new animation against a reduced-motion frame.
 - Avoid: spring physics, overshoot, parallax, pulsing glow, skeleton shimmer, gradient text. Hover feedback is color/opacity only; no lifts.
 

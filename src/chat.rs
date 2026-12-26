@@ -729,7 +729,7 @@ fn league_lobby_label(presence: &serde_json::Value, party: &serde_json::Value) -
         Some(420) => return "Duo",
         Some(440) => return "Flex",
         Some(450 | 720 | 2400) => return "ARAM",
-        Some(1700) => return "Arena",
+        Some(1700 | 1750) => return "Arena",
         Some(400 | 430) => return "Normal",
         Some(480) => return "Swift",
         _ => {}
@@ -821,6 +821,7 @@ mod tests {
             (450, "ARAM"),
             (2400, "ARAM"),
             (1700, "Arena"),
+            (1750, "Arena"),
             (400, "Normal"),
             (480, "Swift"),
         ] {

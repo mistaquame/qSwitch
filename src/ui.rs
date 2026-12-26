@@ -8,7 +8,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -742,6 +742,49 @@ enum RoleSlot {
     Second,
 }
 
+const ROLE_PICKER_DURATION: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RolePickerTarget {
+    Open,
+    Closed,
+    DismissDialog,
+}
+
+#[derive(Clone, Copy)]
+struct RolePicker {
+    slot: RoleSlot,
+    target: RolePickerTarget,
+    started: Instant,
+    from: f32,
+}
+
+impl RolePicker {
+    fn animated_progress(self, now: Instant, reduce_motion: bool) -> Option<f32> {
+        (!reduce_motion && now.duration_since(self.started) < ROLE_PICKER_DURATION)
+            .then(|| self.progress(now))
+    }
+
+    fn progress(self, now: Instant) -> f32 {
+        let time = (now.duration_since(self.started).as_secs_f32()
+            / ROLE_PICKER_DURATION.as_secs_f32())
+        .min(1.);
+        if self.target == RolePickerTarget::Open {
+            self.from + (1. - self.from) * (1. - (1. - time).powi(3))
+        } else {
+            self.from * (1. - time.powi(3))
+        }
+    }
+
+    fn retarget(&mut self, target: RolePickerTarget, now: Instant) {
+        if self.target == RolePickerTarget::Open || target == RolePickerTarget::Open {
+            self.from = self.progress(now);
+            self.started = now;
+        }
+        self.target = target;
+    }
+}
+
 #[derive(Clone)]
 struct QueuePrompt {
     name: String,
@@ -749,7 +792,7 @@ struct QueuePrompt {
     level: Option<u32>,
     start_queue: bool,
     roles: LeagueRoles,
-    role_picker: Option<RoleSlot>,
+    role_picker: Option<RolePicker>,
 }
 
 impl QueuePrompt {
@@ -2667,19 +2710,24 @@ impl Switcher {
             self.busy,
             self.pending.is_some()
         );
-        if (self.busy
-            && !matches!(
-                action,
-                UiAction::ChangeAccount(_, _)
-                    | UiAction::ChooseQueue(_)
-                    | UiAction::ToggleRolePicker(_)
-                    | UiAction::PickRole(_, _)
-                    | UiAction::ToggleStartQueue
-                    | UiAction::ToggleTheme
-                    | UiAction::OpenFavourites
-                    | UiAction::RemoveFavourite(_)
-            )
-            && !(matches!(action, UiAction::Cancel) && self.queue_prompt.is_some()))
+        if self
+            .queue_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.role_picker)
+            .is_some_and(|picker| picker.target == RolePickerTarget::DismissDialog)
+            || (self.busy
+                && !matches!(
+                    action,
+                    UiAction::ChangeAccount(_, _)
+                        | UiAction::ChooseQueue(_)
+                        | UiAction::ToggleRolePicker(_)
+                        | UiAction::PickRole(_, _)
+                        | UiAction::ToggleStartQueue
+                        | UiAction::ToggleTheme
+                        | UiAction::OpenFavourites
+                        | UiAction::RemoveFavourite(_)
+                )
+                && !(matches!(action, UiAction::Cancel) && self.queue_prompt.is_some()))
             || (self.pending.is_some()
                 && !matches!(
                     action,
@@ -2726,6 +2774,15 @@ impl Switcher {
                 if self.favourites_open {
                     self.favourites_open = false;
                     window.focus(&self.focus, cx);
+                    cx.notify();
+                    return;
+                }
+                if let Some(picker) = self
+                    .queue_prompt
+                    .as_mut()
+                    .and_then(|prompt| prompt.role_picker.as_mut())
+                {
+                    picker.retarget(RolePickerTarget::DismissDialog, Instant::now());
                     cx.notify();
                     return;
                 }
@@ -2992,14 +3049,39 @@ impl Switcher {
             }
             UiAction::ToggleRolePicker(slot) => {
                 if let Some(prompt) = &mut self.queue_prompt {
-                    prompt.role_picker = (prompt.role_picker != Some(slot)).then_some(slot);
+                    let now = Instant::now();
+                    match &mut prompt.role_picker {
+                        Some(picker) if picker.target == RolePickerTarget::Open => {
+                            if picker.slot == slot {
+                                picker.retarget(RolePickerTarget::Closed, now);
+                            } else {
+                                picker.slot = slot;
+                            }
+                        }
+                        Some(picker) => {
+                            picker.slot = slot;
+                            picker.retarget(RolePickerTarget::Open, now);
+                        }
+                        None => {
+                            prompt.role_picker = Some(RolePicker {
+                                slot,
+                                target: RolePickerTarget::Open,
+                                started: now,
+                                from: 0.,
+                            });
+                        }
+                    }
                     log::info!("game.queue.role_picker slot={slot:?}");
                 }
             }
             UiAction::PickRole(slot, role) => {
-                if let Some(prompt) = &mut self.queue_prompt {
+                if let Some(prompt) = &mut self.queue_prompt
+                    && let Some(picker) = &mut prompt.role_picker
+                    && picker.slot == slot
+                    && picker.target == RolePickerTarget::Open
+                {
                     prompt.roles.select(slot == RoleSlot::First, role);
-                    prompt.role_picker = None;
+                    picker.retarget(RolePickerTarget::Closed, Instant::now());
                     log::info!(
                         "game.queue.roles first={} second={}",
                         prompt.roles.first.label(),
@@ -4205,11 +4287,10 @@ impl Switcher {
         role: LeagueRole,
         selected: bool,
         accessible_label: String,
-        action: UiAction,
+        action: Option<UiAction>,
         t: Theme,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let click_action = action.clone();
         div()
             .id(id)
             .role(gpui::Role::Button)
@@ -4225,11 +4306,14 @@ impl Switcher {
                 t.line_strong()
             })
             .bg(rgb(t.bg_sunken))
-            .cursor_pointer()
-            .hover(move |s| s.border_color(rgb(t.accent_ink)))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.act(click_action.clone(), window, cx);
-            }))
+            .when_some(action, |button, action| {
+                button
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(rgb(t.accent_ink)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.act(action.clone(), window, cx);
+                    }))
+            })
             .child(
                 gpui::img(role_icon(role))
                     .size(px(26.))
@@ -4252,9 +4336,11 @@ impl Switcher {
             self.queue_role_square(
                 id,
                 role,
-                prompt.role_picker == Some(slot),
+                prompt.role_picker.is_some_and(|picker| {
+                    picker.slot == slot && picker.target == RolePickerTarget::Open
+                }),
                 format!("{caption}: {}", role.label()),
-                UiAction::ToggleRolePicker(slot),
+                Some(UiAction::ToggleRolePicker(slot)),
                 t,
                 cx,
             )
@@ -4268,22 +4354,45 @@ impl Switcher {
             .into_any_element()
     }
 
+    fn advance_role_picker(&mut self, window: &Window, cx: &App) -> f32 {
+        let Some(prompt) = &mut self.queue_prompt else {
+            return 0.;
+        };
+        let Some(picker) = prompt.role_picker else {
+            return 0.;
+        };
+        if let Some(progress) = picker.animated_progress(Instant::now(), cx.reduce_motion()) {
+            window.request_animation_frame();
+            return progress;
+        }
+        match picker.target {
+            RolePickerTarget::Open => return 1.,
+            RolePickerTarget::Closed => prompt.role_picker = None,
+            RolePickerTarget::DismissDialog => self.queue_prompt = None,
+        }
+        0.
+    }
+
     fn queue_role_options(
         &self,
         prompt: &QueuePrompt,
+        progress: f32,
         t: Theme,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let slot = prompt.role_picker?;
-        let current = match slot {
-            RoleSlot::First => prompt.roles.first,
-            RoleSlot::Second => prompt.roles.second,
+        let picker = prompt.role_picker?;
+        let slot = picker.slot;
+        let (current, caption) = match slot {
+            RoleSlot::First => (prompt.roles.first, "Primary role"),
+            RoleSlot::Second => (prompt.roles.second, "Secondary role"),
         };
-        let caption = match slot {
-            RoleSlot::First => "Primary role",
-            RoleSlot::Second => "Secondary role",
-        };
-        let mut options = div().id("role-options").flex().items_center().gap_2();
+        let mut options = div()
+            .id("role-options")
+            .h(px(48.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2();
         for (index, role) in LeagueRole::ALL.into_iter().enumerate() {
             let selected = role == current;
             options = options.child(self.queue_role_square(
@@ -4291,12 +4400,22 @@ impl Switcher {
                 role,
                 selected,
                 format!("{caption}: {}", role.label()),
-                UiAction::PickRole(slot, role),
+                (picker.target == RolePickerTarget::Open).then_some(UiAction::PickRole(slot, role)),
                 t,
                 cx,
             ));
         }
-        Some(options.into_any_element())
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .h(px((48. + 12.) * progress))
+                .opacity(progress)
+                .child(options)
+                .into_any_element(),
+        )
     }
 
     fn queue_start_toggle(&self, checked: bool, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
@@ -4347,7 +4466,12 @@ impl Switcher {
             .into_any_element()
     }
 
-    fn dialog_panel(&self, t: Theme, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+    fn dialog_panel(
+        &self,
+        role_picker_progress: f32,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         if let Some((operation, message)) = &self.pending {
             let (title, confirm_label, confirm_icon, destructive) = confirm_meta(operation);
             let confirm_kind = if destructive {
@@ -4438,8 +4562,8 @@ impl Switcher {
                 t,
                 cx,
             );
-            let mut bottom = div().w_full().flex().flex_col().gap_3();
-            if let Some(options) = self.queue_role_options(prompt, t, cx) {
+            let mut bottom = div().w_full().flex().flex_col();
+            if let Some(options) = self.queue_role_options(prompt, role_picker_progress, t, cx) {
                 bottom = bottom.child(options);
             }
             let bottom = bottom
@@ -4835,6 +4959,7 @@ impl Switcher {
 
 impl Render for Switcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let role_picker_progress = self.advance_role_picker(window, cx);
         let t = self.theme(window);
         let available = !self.busy
             && self.pending.is_none()
@@ -4980,7 +5105,7 @@ impl Render for Switcher {
                     .child(frame),
             )
             .child(self.favourites_panel(available, t, cx));
-        if let Some(dialog) = self.dialog_panel(t, cx) {
+        if let Some(dialog) = self.dialog_panel(role_picker_progress, t, cx) {
             main = main.child(
                 div()
                     .id("dialog-scrim")
@@ -5100,6 +5225,23 @@ impl Render for Switcher {
 }
 
 pub fn open(cx: &mut App) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+
+    let mut animations_enabled = 1i32;
+    // The Windows setting is returned through a writable BOOL pointer.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animations_enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    if read != 0 {
+        cx.set_reduce_motion(animations_enabled == 0);
+    }
     register_fonts(cx);
     cx.bind_keys([
         KeyBinding::new("tab", NextControl, None),
@@ -5152,6 +5294,39 @@ pub fn open(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_picker_reverses_from_its_current_height() {
+        let started = Instant::now();
+        let mut picker = RolePicker {
+            slot: RoleSlot::First,
+            target: RolePickerTarget::Open,
+            started,
+            from: 0.,
+        };
+        let halfway = started + ROLE_PICKER_DURATION / 2;
+        assert_eq!(picker.animated_progress(halfway, false), Some(0.875));
+        assert_eq!(picker.animated_progress(started, true), None);
+
+        picker.retarget(RolePickerTarget::Closed, halfway);
+        assert_eq!(picker.progress(halfway), 0.875);
+        let closing_halfway = halfway + ROLE_PICKER_DURATION / 2;
+        let closing_progress = picker.progress(closing_halfway);
+        assert_eq!(closing_progress, 0.875 * 0.875);
+        assert_eq!(picker.progress(halfway + ROLE_PICKER_DURATION), 0.);
+
+        picker.retarget(RolePickerTarget::Open, closing_halfway);
+        assert_eq!(picker.progress(closing_halfway), closing_progress);
+        assert_eq!(picker.progress(closing_halfway + ROLE_PICKER_DURATION), 1.);
+
+        let fully_open = closing_halfway + ROLE_PICKER_DURATION;
+        picker.retarget(RolePickerTarget::Closed, fully_open);
+        let dismiss = fully_open + ROLE_PICKER_DURATION / 2;
+        picker.retarget(RolePickerTarget::DismissDialog, dismiss);
+        assert_eq!(picker.progress(dismiss), 0.875);
+        assert_eq!(picker.progress(fully_open + ROLE_PICKER_DURATION), 0.);
+        assert_eq!(picker.animated_progress(dismiss, true), None);
+    }
 
     #[test]
     fn client_only_ignores_start_queue_and_still_tracks_league() {

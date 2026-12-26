@@ -660,7 +660,7 @@ impl LeagueQueue {
             Self::Normal => 430,
             Self::Swiftplay => 480,
             Self::AramMayhem => 2400,
-            Self::Arena => 1700,
+            Self::Arena => 1750,
         }
     }
 
@@ -774,6 +774,17 @@ fn json_true(bytes: &[u8]) -> bool {
     serde_json::from_slice::<bool>(bytes).unwrap_or(false)
 }
 
+fn lobby_matches_queue(bytes: &[u8], queue: LeagueQueue) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/gameConfig/queueId")
+                .and_then(|id| id.as_u64())
+        })
+        .is_some_and(|id| id == u64::from(queue.id()))
+}
+
 fn lobby_started_message(queue: LeagueQueue, start_queue: bool) -> String {
     if start_queue {
         format!(
@@ -799,6 +810,8 @@ fn enter_league_lobby(
     let roles_body = role_preferences_body(roles);
     let mut lobby_ready = false;
     let mut roles_ready = !queue.uses_roles();
+    let mut lobby_stable_since: Option<Instant> = None;
+    let mut last_lobby_post: Option<Instant> = None;
     let mut last_error = None;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -819,12 +832,36 @@ fn enter_league_lobby(
                     let lobby_unlocked = league_get(LEAGUE_LOBBY_CONFIG_READY, 64)
                         .ok()
                         .is_some_and(|bytes| json_true(&bytes));
-                    if !lobby_ready && lobby_unlocked {
+                    // The client can accept the lobby and then discard it while it finishes
+                    // starting up ("removed from the party"), which only shows up on a re-read.
+                    let lobby_present = league_get(LEAGUE_LOBBY, 512 * 1024)
+                        .ok()
+                        .is_some_and(|bytes| lobby_matches_queue(&bytes, queue));
+                    if lobby_present {
+                        let since = *lobby_stable_since.get_or_insert_with(Instant::now);
+                        if !lobby_ready
+                            && phase == "Lobby"
+                            && since.elapsed() >= Duration::from_secs(2)
+                        {
+                            log::debug!("game.queue.lobby_confirmed queue={}", queue.id());
+                            lobby_ready = true;
+                            last_error = None;
+                        }
+                    } else {
+                        lobby_stable_since = None;
+                        if lobby_ready {
+                            log::debug!("game.queue.lobby_lost queue={}", queue.id());
+                            lobby_ready = false;
+                            roles_ready = !queue.uses_roles();
+                        }
+                    }
+                    let can_post =
+                        last_lobby_post.is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+                    if !lobby_present && !lobby_ready && lobby_unlocked && can_post {
+                        last_lobby_post = Some(Instant::now());
                         match league_post(LEAGUE_LOBBY, Some(body.as_bytes())) {
                             Ok(_) => {
                                 log::debug!("game.queue.lobby_created queue={}", queue.id());
-                                lobby_ready = true;
-                                last_error = None;
                             }
                             Err(error) => {
                                 log::debug!(
@@ -878,8 +915,32 @@ fn enter_league_lobby(
                     if lobby_ready && roles_ready {
                         match league_post(LEAGUE_LOBBY_SEARCH, None) {
                             Ok(_) => {
-                                log::debug!("game.queue.search_started queue={}", queue.id());
-                                return Ok(lobby_started_message(queue, true));
+                                // Make sure the queue actually started: the lobby can be
+                                // dropped right after the search request is accepted.
+                                thread::sleep(Duration::from_millis(1500));
+                                let found = league_get(LEAGUE_GAMEFLOW_PHASE, 1024)
+                                    .ok()
+                                    .and_then(|bytes| gameflow_phase(&bytes).ok())
+                                    .is_some_and(|phase| {
+                                        matches!(
+                                            phase.as_str(),
+                                            "Matchmaking"
+                                                | "ReadyCheck"
+                                                | "ChampSelect"
+                                                | "InProgress"
+                                        )
+                                    });
+                                if found {
+                                    log::debug!("game.queue.search_started queue={}", queue.id());
+                                    return Ok(lobby_started_message(queue, true));
+                                }
+                                lobby_ready = false;
+                                lobby_stable_since = None;
+                                roles_ready = !queue.uses_roles();
+                                last_error = Some(format!(
+                                    "the {} lobby closed before matchmaking could start.",
+                                    queue.label()
+                                ));
                             }
                             Err(error) => {
                                 log::debug!(
@@ -2526,7 +2587,7 @@ mod tests {
             LeagueQueue::AramMayhem,
             LeagueQueue::Arena,
         ];
-        assert_eq!(all.map(LeagueQueue::id), [420, 440, 430, 480, 2400, 1700]);
+        assert_eq!(all.map(LeagueQueue::id), [420, 440, 430, 480, 2400, 1750]);
         assert_eq!(
             all.map(LeagueQueue::label),
             [
@@ -2544,7 +2605,7 @@ mod tests {
                 .copied()
                 .map(LeagueQueue::id)
                 .collect::<Vec<_>>(),
-            [420, 440, 2400, 1700]
+            [420, 440, 2400, 1750]
         );
         assert_eq!(
             LeagueQueue::options(Some(29))
@@ -2552,7 +2613,7 @@ mod tests {
                 .copied()
                 .map(LeagueQueue::id)
                 .collect::<Vec<_>>(),
-            [430, 480, 2400, 1700]
+            [430, 480, 2400, 1750]
         );
         assert_eq!(
             LeagueQueue::options(Some(30))
@@ -2560,7 +2621,7 @@ mod tests {
                 .copied()
                 .map(LeagueQueue::id)
                 .collect::<Vec<_>>(),
-            [420, 440, 2400, 1700]
+            [420, 440, 2400, 1750]
         );
         for queue in all {
             let value: serde_json::Value = serde_json::from_str(&queue_lobby_body(queue)).unwrap();
@@ -2604,6 +2665,20 @@ mod tests {
                 second: LeagueRole::Jungle,
             }
         );
+        assert!(lobby_matches_queue(
+            br#"{"gameConfig":{"queueId":2400}}"#,
+            LeagueQueue::AramMayhem
+        ));
+        assert!(lobby_matches_queue(
+            br#"{"gameConfig":{"queueId":1750}}"#,
+            LeagueQueue::Arena
+        ));
+        assert!(!lobby_matches_queue(
+            br#"{"gameConfig":{"queueId":1700}}"#,
+            LeagueQueue::Arena
+        ));
+        assert!(!lobby_matches_queue(b"{}", LeagueQueue::Arena));
+        assert!(!lobby_matches_queue(b"not json", LeagueQueue::Arena));
         assert!(lobby_started_message(LeagueQueue::SoloDuo, true).contains("started matchmaking"));
         assert!(lobby_started_message(LeagueQueue::SoloDuo, false).contains("not started"));
     }
