@@ -1728,11 +1728,20 @@ impl Switcher {
             };
             self.friend_icons
                 .insert((profile.to_lowercase(), friend.name.to_lowercase()), id);
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.icon_images.entry(id) {
-                entry.insert(None);
-                missing.push(id);
-            }
+            missing.push(id);
         }
+        self.load_icon_images(missing, cx);
+    }
+
+    fn load_icon_images(&mut self, mut missing: Vec<u32>, cx: &mut Context<Self>) {
+        missing.retain(|id| {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.icon_images.entry(*id) {
+                entry.insert(None);
+                true
+            } else {
+                false
+            }
+        });
         if missing.is_empty() {
             return;
         }
@@ -1761,7 +1770,13 @@ impl Switcher {
         cx.spawn(async move |entity, cx| {
             let images = task.await;
             let _ = entity.update(cx, |view, cx| {
-                view.icon_images.extend(images);
+                for (id, image) in images {
+                    if image.is_some() {
+                        view.icon_images.insert(id, image);
+                    } else {
+                        view.icon_images.remove(&id);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -2055,6 +2070,35 @@ impl Switcher {
             Some(_) => "Working… Closing Riot processes and updating local session data.".into(),
             None => "Loading profiles…".into(),
         };
+        let mut friend_icons = match &operation {
+            Some(
+                Operation::Launch {
+                    name,
+                    product: Product::League,
+                    ..
+                }
+                | Operation::Resume {
+                    name,
+                    product: Product::League,
+                },
+            ) => self
+                .favourites
+                .iter()
+                .filter(|favourite| favourite_uses_active_account(favourite, Some(name)))
+                .filter(|favourite| {
+                    self.friend_icons
+                        .get(&(name.to_lowercase(), favourite.name.to_lowercase()))
+                        .and_then(|id| self.icon_images.get(id))
+                        .and_then(|image| image.as_ref())
+                        .is_none()
+                })
+                .map(|favourite| riot::FriendIcon {
+                    name: favourite.name.clone(),
+                    icon: None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         let completed_operation = operation.clone();
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(Operation::Launch { name, product, .. } | Operation::Resume { name, product }) =
@@ -2112,9 +2156,15 @@ impl Switcher {
         let task = cx.background_executor().spawn(async move {
             let result = operation
                 .map(|op| {
-                    riot::execute(&store, op, &stop, |message, error| {
-                        let _ = progress_tx.send((message, error));
-                    })
+                    riot::execute(
+                        &store,
+                        op,
+                        &stop,
+                        |message, error| {
+                            let _ = progress_tx.send((message, error));
+                        },
+                        &mut friend_icons,
+                    )
                 })
                 .transpose();
             drop(progress_tx);
@@ -2169,16 +2219,57 @@ impl Switcher {
                     }
                 }
             }
-            (result, list, active, avatars, levels, ranks, notes, resume)
+            (
+                result,
+                list,
+                active,
+                avatars,
+                levels,
+                ranks,
+                notes,
+                resume,
+                friend_icons,
+            )
         });
         cx.spawn(async move |entity, cx| {
-            let (result, list, active, avatars, levels, ranks, notes, (resume, warning)) =
-                task.await;
+            let (
+                result,
+                list,
+                active,
+                avatars,
+                levels,
+                ranks,
+                notes,
+                (resume, warning),
+                friend_icons,
+            ) = task.await;
             let _ = entity.update(cx, |view, cx| {
                 let succeeded = result.is_ok();
                 view.busy = false;
                 view.close_warning = false;
                 view.active_profile = active;
+                if let Some(
+                    Operation::Launch {
+                        name,
+                        product: Product::League,
+                        ..
+                    }
+                    | Operation::Resume {
+                        name,
+                        product: Product::League,
+                    },
+                ) = &completed_operation
+                {
+                    let mut missing = Vec::new();
+                    for friend in friend_icons {
+                        if let Some(id) = friend.icon {
+                            view.friend_icons
+                                .insert((name.to_lowercase(), friend.name.to_lowercase()), id);
+                            missing.push(id);
+                        }
+                    }
+                    view.load_icon_images(missing, cx);
+                }
                 if matches!(
                     &completed_operation,
                     Some(Operation::Launch { .. } | Operation::Resume { .. })
@@ -3893,7 +3984,7 @@ impl Switcher {
                                     self.active_profile.as_deref().unwrap_or("None")
                                 )
                             } else {
-                                "qSWITCH · LOCAL".to_owned()
+                                "CHANGE PENDING".to_owned()
                             },
                             t.faint(),
                         )

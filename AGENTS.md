@@ -97,10 +97,11 @@ Require `deceive-localhost.molenzwiebel.xyz` ? `127.0.0.1`; cache the public cer
 
 - Startup window is centered at 1280 x 760px; minimum remains 720 x 640px with responsive action wrapping.
 
-- Small chrome captions use dry humour: title count `03 ALTER EGOS` / `NO ALTER EGOS`, profile caption `SAME PLAYER` plus version. Main copy, action labels, errors and session-safety instructions stay factual.
+- Small chrome captions use dry humour: title count `03 ALTER EGOS` / `NO ALTER EGOS`, profile caption `SAME PLAYER` plus version. Pop-up header captions read `CHANGE PENDING`; the favourites picker retains its active-account header. Main copy, action labels, errors and session-safety instructions stay factual.
 
 - Profile buttons: League/TFT/Valorant, square note before League, delete. Row click selects UI-active account (not a session swap); keep its `APP_HUES` tint/top rule visible. Badge drag reorders/renumbers persistently. Hues use a positional six-colour cycle and change on reorder.
 - Favourites show 32px square summoner icons from roster/League presence; public images load off-thread and remain in memory across selection changes. Missing/ambiguous icons use an initial placeholder; no extra account connections or saved-session writes.
+- For a tracked League launch/resume, capture `/lol-chat/v1/friends` icon IDs only when favourites from that source account lack loaded icons, including offline friends. Retry at most every 5 seconds until IDs resolve; no friend-icon requests when none are missing. Apply after tracking via the existing background image loader; no status updates or extra chat connections.
 - Favourite rows show subtle green (online) / red (offline) backgrounds instead of dots; unavailable stays neutral grey. Only ready, unambiguous presence from the selected source account is current; legacy source-less favourites use the selection. Non-active accounts remain neutral. Picker dots stay unchanged.
 - Favourites: fixed 260px right column, own header/add/list/scroll, live dots and remove; source account below name. Picker shows active account in header, filters by display name, sorts online first, hides favourites, stays open after adding.
 - Confirm delete/overwrite/prepare with action-specific labels. Support Escape/Cancel/scrim dismissal (including cancelling League CHANGE ACCOUNT); show validation inline. Disable conflicting launch/destructive controls and offline switch during dialogs/operations. Focus rings must not shift layout. Keep one progress/error status line.

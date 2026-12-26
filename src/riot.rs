@@ -1802,17 +1802,61 @@ pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
     (None, None)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FriendIcon {
+    pub name: String,
+    pub icon: Option<u32>,
+}
+
+fn capture_missing_friend_icons(
+    icons: &mut [FriendIcon],
+    fetch: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    if icons.iter().all(|friend| friend.icon.is_some()) {
+        return Ok(());
+    }
+    let body = fetch()?;
+    let friends: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| io::Error::other("League returned unreadable friend icon metadata."))?;
+    let friends = friends
+        .as_array()
+        .ok_or_else(|| io::Error::other("League returned unreadable friend icon metadata."))?;
+    for target in icons.iter_mut().filter(|target| target.icon.is_none()) {
+        let mut matches = friends.iter().filter(|friend| {
+            friend
+                .get("gameName")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| friend.get("name").and_then(|value| value.as_str()))
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(&target.name))
+        });
+        let Some(friend) = matches.next() else {
+            continue;
+        };
+        if matches.next().is_some() {
+            continue;
+        }
+        target.icon = friend
+            .get("icon")
+            .and_then(|icon| icon.as_u64())
+            .and_then(|icon| u32::try_from(icon).ok());
+    }
+    Ok(())
+}
+
 fn track_and_backup(
     store: &Store,
     name: &str,
     product: Product,
     queue_error: Option<String>,
     stop: &AtomicBool,
+    friend_icons: &mut [FriendIcon],
 ) -> io::Result<String> {
     // Direct-launch Riot Client can tear down its local API with the game, so
     // capture metadata while the game is still running and fall back at exit.
     let mut icon = None;
     let mut next_icon_try = Instant::now();
+    let mut next_friend_icon_try = Instant::now();
     let capture_level = matches!(product, Product::League);
     let mut league_level = None;
     let mut league_level_error = None;
@@ -1828,6 +1872,16 @@ fn track_and_backup(
             break;
         }
         let now = Instant::now();
+        if product == Product::League
+            && friend_icons.iter().any(|friend| friend.icon.is_none())
+            && now >= next_friend_icon_try
+        {
+            // Optional metadata only; failure never interrupts tracking or backup.
+            let _ = capture_missing_friend_icons(friend_icons, || {
+                league_get(LEAGUE_FRIENDS, 512 * 1024)
+            });
+            next_friend_icon_try = Instant::now() + Duration::from_secs(5);
+        }
         if icon.is_none() && now >= next_icon_try {
             if let Ok(id) = current_icon() {
                 log::debug!("avatar.metadata.ready icon_id={id}");
@@ -1969,6 +2023,7 @@ pub fn execute(
     operation: Operation,
     stop: &AtomicBool,
     progress: impl Fn(String, bool),
+    friend_icons: &mut [FriendIcon],
 ) -> io::Result<String> {
     let started = Instant::now();
     let action = match &operation {
@@ -2172,7 +2227,7 @@ pub fn execute(
                     }
                 }
             }
-            track_and_backup(store, &name, product, queue_error, stop)
+            track_and_backup(store, &name, product, queue_error, stop, friend_icons)
         }
         Operation::Resume { name, product } => {
             store.profile(&name)?;
@@ -2183,7 +2238,7 @@ pub fn execute(
                     product.label()
                 );
             }
-            track_and_backup(store, &name, product, None, stop)
+            track_and_backup(store, &name, product, None, stop, friend_icons)
         }
     })();
     match &result {
@@ -2202,6 +2257,79 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friend_icon_capture_never_fetches_when_nothing_is_missing() {
+        capture_missing_friend_icons(&mut [], || panic!("empty account must not fetch")).unwrap();
+        let mut icons = vec![FriendIcon {
+            name: "Friend".into(),
+            icon: Some(29),
+        }];
+        capture_missing_friend_icons(&mut icons, || panic!("complete icons must not fetch"))
+            .unwrap();
+    }
+
+    #[test]
+    fn friend_icon_capture_fills_offline_favourites_and_stops_fetching() {
+        let mut icons = vec![
+            FriendIcon {
+                name: "Friend".into(),
+                icon: None,
+            },
+            FriendIcon {
+                name: "Existing".into(),
+                icon: Some(29),
+            },
+        ];
+        capture_missing_friend_icons(&mut icons, || {
+            Ok(br#"[
+            {"gameName":"FRIEND","name":"Old name","availability":"offline","icon":5027},
+            {"gameName":"Existing","availability":"chat","icon":99}
+        ]"#
+            .to_vec())
+        })
+        .unwrap();
+        assert_eq!(icons[0].icon, Some(5027));
+        assert_eq!(icons[1].icon, Some(29));
+        capture_missing_friend_icons(&mut icons, || panic!("resolved icons must not fetch again"))
+            .unwrap();
+    }
+
+    #[test]
+    fn friend_icon_capture_rejects_ambiguous_names_and_invalid_ids() {
+        let mut icons = vec![
+            FriendIcon {
+                name: "Duplicate".into(),
+                icon: None,
+            },
+            FriendIcon {
+                name: "Negative".into(),
+                icon: None,
+            },
+            FriendIcon {
+                name: "Overflow".into(),
+                icon: None,
+            },
+            FriendIcon {
+                name: "Missing".into(),
+                icon: None,
+            },
+        ];
+        capture_missing_friend_icons(&mut icons, || {
+            Ok(br#"[
+            {"gameName":"Duplicate","icon":29}, {"gameName":"duplicate","icon":99},
+            {"gameName":"Negative","icon":-1}, {"gameName":"Overflow","icon":4294967296}
+        ]"#
+            .to_vec())
+        })
+        .unwrap();
+        assert!(icons.iter().all(|friend| friend.icon.is_none()));
+        let error = capture_missing_friend_icons(&mut icons, || {
+            Ok(b"private response must not be echoed".to_vec())
+        })
+        .unwrap_err();
+        assert!(!error.to_string().contains("private response"));
+    }
 
     #[test]
     fn friend_lobby_join_revalidates_identity_and_party() {
