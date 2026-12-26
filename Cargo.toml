@@ -1,22 +1,32 @@
 [package]
 name = "qswitch"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
+base64 = "0.23.1"
 gpui = "~0.3.0"
 gpui_platform = "~0.3.0"
 log = { version = "0.4.35", features = ["release_max_level_off"] }
+native-tls = "0.2"
+roxmltree = "0.21.3"
 serde_json = "1.0.157"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-native-tls = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 unicode-segmentation = "1.14.0"
 winreg = "0.56.0"
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_Security", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_Security", "Win32_System_Registry", "Win32_Networking_WinHttp"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# qSwitch patch: demand-driven frames on Windows so an idle window stops
+# calling DwmFlush at every display refresh (see third_party/README.md).
+[patch.crates-io]
+gpui_platform_windows = { path = "third_party/gpui_platform_windows" }

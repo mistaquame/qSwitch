@@ -2,8 +2,11 @@ use crate::profiles::{Store, remove_tree};
 use std::{
     ffi::OsString,
     fs,
-    io::{self, Read},
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    io::{self, Read, Write},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -15,7 +18,7 @@ use windows_sys::{
         Foundation::*,
         Networking::WinHttp::*,
         System::{Com::CoTaskMemFree, Diagnostics::ToolHelp::*, Threading::*},
-        UI::Shell::*,
+        UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
     },
     core::GUID,
 };
@@ -37,11 +40,18 @@ const RIOT_PROCESSES: &[&str] = &[
     "LeagueClientUx",
     "LeagueClientUxRender",
     "League of Legends",
+    "TFTClient",
+    "TFTClient-Win64-Shipping",
     "VALORANT-Win64-Shipping",
     "VALORANT",
 ];
 const LEAGUE_ARGS: &[&str] = &[
     "--launch-product=league_of_legends",
+    "--launch-patchline=live",
+    "--allow-direct-launch",
+];
+const TFT_ARGS: &[&str] = &[
+    "--launch-product=teamfighttactics",
     "--launch-patchline=live",
     "--allow-direct-launch",
 ];
@@ -61,6 +71,7 @@ const LEAGUE_LOBBY: &str = "/lol-lobby/v2/lobby";
 const LEAGUE_LOBBY_POSITION_PREFERENCES: &str =
     "/lol-lobby/v2/lobby/members/localMember/position-preferences";
 const LEAGUE_LOBBY_SEARCH: &str = "/lol-lobby/v2/lobby/matchmaking/search";
+const LEAGUE_FRIENDS: &str = "/lol-chat/v1/friends";
 const ICON_HOST: &str = "ddragon.leagueoflegends.com";
 const UPDATE_HOST: &str = "api.github.com";
 const UPDATE_PATH: &str = "/repos/mistaquame/qSwitch/releases/latest";
@@ -134,6 +145,81 @@ fn http_request(
     local_password: Option<&str>,
     limit: usize,
 ) -> io::Result<Vec<u8>> {
+    let (status, bytes) =
+        http_request_status(method, host, port, path, body, local_password, &[], limit)?;
+    if !(200..300).contains(&status) {
+        return Err(io::Error::other(format!(
+            "HTTP request returned HTTP {status}."
+        )));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn https_get_status(
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    limit: usize,
+) -> io::Result<(u32, Vec<u8>)> {
+    http_request_status("GET", host, port, path, None, None, headers, limit)
+}
+
+pub(crate) fn https_post_status(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &[u8],
+    headers: &[(String, String)],
+    limit: usize,
+) -> io::Result<(u32, Vec<u8>)> {
+    http_request_status("POST", host, port, path, Some(body), None, headers, limit)
+}
+
+/// Builds the WinHTTP user agent and header block; caller values override JSON default.
+fn request_headers(extra_headers: &[(String, String)]) -> io::Result<(String, String)> {
+    let mut agent = "qSwitch/0.1".to_owned();
+    let mut header_text = String::new();
+    let mut has_content_type = false;
+    for (name, value) in extra_headers {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid HTTP request header.",
+            ));
+        }
+        if name.eq_ignore_ascii_case("user-agent") {
+            agent = value.clone();
+        } else {
+            has_content_type |= name.eq_ignore_ascii_case("content-type");
+            header_text.push_str(name);
+            header_text.push_str(": ");
+            header_text.push_str(value);
+            header_text.push_str("\r\n");
+        }
+    }
+    if !has_content_type {
+        header_text.insert_str(0, "Content-Type: application/json\r\n");
+    }
+    Ok((agent, header_text))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request_status(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Option<&[u8]>,
+    local_password: Option<&str>,
+    extra_headers: &[(String, String)],
+    limit: usize,
+) -> io::Result<(u32, Vec<u8>)> {
     if local_password.is_some() && host != "127.0.0.1" {
         return Err(io::Error::other(
             "Local API credentials must stay on loopback.",
@@ -146,14 +232,16 @@ fn http_request(
             Err(io::Error::last_os_error())
         }
     };
-    let agent = wide("qSwitch/0.1");
     let host = wide(host);
     let verb = wide(method);
     let path = wide(path);
-    let headers = wide("Content-Type: application/json\r\n");
-    let headers = body.map_or((std::ptr::null(), 0), |_| {
-        (headers.as_ptr(), (headers.len() - 1) as u32)
-    });
+    let (agent_text, header_text) = request_headers(extra_headers)?;
+    let agent = wide(&agent_text);
+    let headers_wide = wide(&header_text);
+    let headers = (
+        headers_wide.as_ptr(),
+        (headers_wide.len().saturating_sub(1)) as u32,
+    );
     unsafe {
         // Separate direct sessions; no proxy, cookies, or credential-bearing redirects.
         let session = HttpHandle::new(WinHttpOpen(
@@ -235,11 +323,6 @@ fn http_request(
             &mut size,
             std::ptr::null_mut(),
         ))?;
-        if !(200..300).contains(&status) {
-            return Err(io::Error::other(format!(
-                "HTTP request returned HTTP {status}."
-            )));
-        }
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut bytes = vec![];
         loop {
@@ -271,7 +354,7 @@ fn http_request(
                 break;
             }
         }
-        Ok(bytes)
+        Ok((status, bytes))
     }
 }
 
@@ -551,18 +634,32 @@ fn current_league_rank() -> io::Result<Option<String>> {
 pub enum LeagueQueue {
     SoloDuo,
     Flex,
-    Aram,
+    Normal,
+    Swiftplay,
+    AramMayhem,
     Arena,
 }
 
+/// Level below which ranked queues are locked and normal/swiftplay replace them.
+const UNRANKED_QUEUE_LEVEL: u32 = 30;
+
 impl LeagueQueue {
-    pub const ALL: [Self; 4] = [Self::SoloDuo, Self::Flex, Self::Aram, Self::Arena];
+    /// Queues offered in the picker for a profile's last known League level.
+    pub fn options(level: Option<u32>) -> &'static [Self] {
+        if level.is_some_and(|level| level < UNRANKED_QUEUE_LEVEL) {
+            &[Self::Normal, Self::Swiftplay, Self::AramMayhem, Self::Arena]
+        } else {
+            &[Self::SoloDuo, Self::Flex, Self::AramMayhem, Self::Arena]
+        }
+    }
 
     pub fn id(self) -> u32 {
         match self {
             Self::SoloDuo => 420,
             Self::Flex => 440,
-            Self::Aram => 450,
+            Self::Normal => 430,
+            Self::Swiftplay => 480,
+            Self::AramMayhem => 2400,
             Self::Arena => 1700,
         }
     }
@@ -571,13 +668,15 @@ impl LeagueQueue {
         match self {
             Self::SoloDuo => "SOLO/DUO",
             Self::Flex => "FLEX",
-            Self::Aram => "ARAM",
+            Self::Normal => "NORMAL",
+            Self::Swiftplay => "SWIFTPLAY",
+            Self::AramMayhem => "ARAM MAYHEM",
             Self::Arena => "ARENA",
         }
     }
 
     fn uses_roles(self) -> bool {
-        matches!(self, Self::SoloDuo | Self::Flex)
+        matches!(self, Self::SoloDuo | Self::Flex | Self::Normal)
     }
 }
 
@@ -828,6 +927,137 @@ fn enter_league_lobby(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeagueJoin {
+    pub friend: String,
+    pub puuid: String,
+    pub party_id: String,
+}
+
+fn party_join_path(id: &str) -> io::Result<String> {
+    if !crate::chat::valid_party_id(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid League party identifier.",
+        ));
+    }
+    Ok(format!("/lol-lobby/v2/party/{id}/join"))
+}
+
+fn friend_party(bytes: &[u8], target: &LeagueJoin) -> io::Result<bool> {
+    let friends: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("League returned an unreadable friend list."))?;
+    let friends = friends
+        .as_array()
+        .ok_or_else(|| io::Error::other("League returned an unreadable friend list."))?;
+    let Some(friend) = friends
+        .iter()
+        .find(|friend| friend.get("puuid").and_then(|v| v.as_str()) == Some(&target.puuid))
+    else {
+        return Ok(false);
+    };
+    Ok(friend
+        .get("lol")
+        .and_then(crate::chat::league_party)
+        .as_ref()
+        .map(|party| party.id.as_str())
+        == Some(&target.party_id)
+        && !matches!(
+            friend.get("availability").and_then(|v| v.as_str()),
+            Some("offline" | "mobile")
+        ))
+}
+
+fn joined_party(bytes: &[u8], party_id: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .is_some_and(|lobby| lobby.get("partyId").and_then(|v| v.as_str()) == Some(party_id))
+}
+
+fn join_league_friend(name: &str, target: &LeagueJoin, stop: &AtomicBool) -> io::Result<String> {
+    let path = party_join_path(&target.party_id)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut requested = false;
+    let mut last_error = "The client or friend's open lobby is not ready.".to_owned();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if processes(&["LeagueClient"])?.is_empty() {
+            return Err(io::Error::other(
+                "League Client closed before the lobby could be joined.",
+            ));
+        }
+        // The launch path restored this saved profile; legacy profile names need not be Riot IDs.
+        let account_ready = league_get(LEAGUE_CURRENT_SUMMONER, 16 * 1024).is_ok()
+            && league_get(LEAGUE_LOBBY_CONFIG_READY, 64).is_ok_and(|bytes| json_true(&bytes));
+        if account_ready {
+            if league_get(LEAGUE_LOBBY, 64 * 1024)
+                .is_ok_and(|bytes| joined_party(&bytes, &target.party_id))
+            {
+                return Ok(format!(
+                    "Joined {}'s League lobby as {name}. Keep qSwitch open until League exits.",
+                    target.friend
+                ));
+            }
+            if !requested {
+                if let Ok(bytes) = league_get(LEAGUE_GAMEFLOW_PHASE, 1024)
+                    && let Ok(phase) = gameflow_phase(&bytes)
+                    && !matches!(phase.as_str(), "None" | "Lobby")
+                {
+                    return Err(io::Error::other(
+                        "League is already in a queue or game; the friend's lobby was not joined.",
+                    ));
+                }
+                if league_get(LEAGUE_FRIENDS, 512 * 1024)
+                    .is_ok_and(|bytes| friend_party(&bytes, target).unwrap_or(false))
+                {
+                    let api = league_api()?;
+                    match http_request_status(
+                        "POST",
+                        "127.0.0.1",
+                        api.port,
+                        &path,
+                        None,
+                        Some(&api.password),
+                        &[],
+                        64 * 1024,
+                    ) {
+                        Ok((status, _)) if (200..300).contains(&status) => {
+                            requested = true;
+                            last_error = "League accepted the request but has not confirmed the requested party.".to_owned();
+                        }
+                        Ok((423 | 429 | 500..=599, _)) => {
+                            last_error =
+                                "League temporarily locked the lobby join request.".to_owned()
+                        }
+                        Ok((status, _)) => {
+                            return Err(io::Error::other(format!(
+                                "League rejected the lobby join (HTTP {status}). The lobby may be closed, full, or unavailable to this account."
+                            )));
+                        }
+                        Err(error) => {
+                            last_error = format!("League lobby join request failed: {error}")
+                        }
+                    }
+                } else {
+                    last_error = "The friend is no longer advertising that open lobby to this account; it may be closed, full, or changed.".to_owned();
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Could not join {}'s lobby within 2 minutes. {last_error}",
+                    target.friend
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn version_parts(text: &str) -> Option<(u64, u64, u64)> {
     let text = text.trim().trim_start_matches(['v', 'V']);
     let mut parts = text.split('.');
@@ -888,6 +1118,8 @@ pub fn check_for_update() -> io::Result<Option<AvailableUpdate>> {
     parse_latest_release(&bytes, env!("CARGO_PKG_VERSION"))
 }
 
+pub const INSTALL_HOSTS_ARG: &str = "--install-hosts-entry";
+
 pub fn open_url(url: &str) -> io::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let operation = wide("open");
@@ -909,7 +1141,188 @@ pub fn open_url(url: &str) -> io::Result<()> {
     }
 }
 
-fn download_icon(id: u32) -> io::Result<Vec<u8>> {
+fn hosts_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\drivers\etc\hosts")
+}
+
+pub fn install_localhost_hosts_entry() -> io::Result<()> {
+    ensure_hosts_entry(&hosts_path(), crate::deceive::LOCALHOST_DOMAIN)?;
+    let _ = Command::new("ipconfig")
+        .arg("/flushdns")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    Ok(())
+}
+
+fn ensure_hosts_entry(path: &Path, domain: &str) -> io::Result<()> {
+    let existing = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "Could not read the Windows hosts file {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let mut found = false;
+    if let Some(bytes) = &existing {
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = match line.iter().position(|byte| *byte == b'#') {
+                Some(index) => &line[..index],
+                None => line,
+            };
+            let text = String::from_utf8_lossy(line);
+            let mut fields = text.split_whitespace();
+            let Some(ip) = fields.next() else {
+                continue;
+            };
+            if fields.any(|host| host.eq_ignore_ascii_case(domain)) {
+                if ip != "127.0.0.1" {
+                    return Err(io::Error::other(format!(
+                        "The Windows hosts file maps {domain} to {ip}. Change it to 127.0.0.1 or remove that line, then try again."
+                    )));
+                }
+                found = true;
+            }
+        }
+    }
+    if found {
+        return Ok(());
+    }
+    let mut append = Vec::new();
+    if let Some(bytes) = &existing
+        && !bytes.is_empty()
+        && !bytes.ends_with(b"\n")
+    {
+        append.extend_from_slice(if bytes.ends_with(b"\r") {
+            &b"\n"[..]
+        } else {
+            &b"\r\n"[..]
+        });
+    }
+    append.extend_from_slice(format!("127.0.0.1 {domain}\r\n").as_bytes());
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "Could not open the Windows hosts file {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+    file.write_all(&append).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Could not add the hosts entry to {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    file.flush().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Could not save the Windows hosts file {}: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn install_hosts_elevated() -> io::Result<()> {
+    let domain = crate::deceive::LOCALHOST_DOMAIN;
+    let exe = std::env::current_exe()?;
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let verb = wide("runas");
+    let params = wide(INSTALL_HOSTS_ARG);
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = exe_wide.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+    let started = unsafe { ShellExecuteExW(&mut info) };
+    if started == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Administrator approval was canceled. Turn on Appear as offline again and approve the prompt, or add '127.0.0.1 {domain}' to the Windows hosts file or switch DNS."
+                ),
+            ));
+        }
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "Could not start the administrator helper: {error}. Add '127.0.0.1 {domain}' to the Windows hosts file or switch DNS."
+            ),
+        ));
+    }
+    if info.hProcess.is_null() {
+        return Err(io::Error::other(
+            "Windows did not return the administrator helper process.",
+        ));
+    }
+    let process = Handle(info.hProcess);
+    let wait = unsafe { WaitForSingleObject(process.0, 60_000) };
+    if wait != WAIT_OBJECT_0 {
+        return Err(if wait == WAIT_TIMEOUT {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out waiting for the administrator helper.",
+            )
+        } else {
+            io::Error::last_os_error()
+        });
+    }
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(process.0, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "The administrator helper could not update the Windows hosts file. Add '127.0.0.1 {domain}' to the hosts file (remove any conflicting line) or switch DNS, then try again."
+        )));
+    }
+    Ok(())
+}
+
+pub fn ensure_localhost_resolution() -> io::Result<()> {
+    if crate::deceive::localhost_resolution_ok() {
+        return Ok(());
+    }
+    log::info!("hosts.install.begin");
+    install_hosts_elevated()?;
+    for attempt in 0..10 {
+        if crate::deceive::localhost_resolution_ok() {
+            log::info!("hosts.install.complete attempt={attempt}");
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    log::error!("hosts.install.unresolved");
+    Err(io::Error::other(format!(
+        "Added the hosts entry, but {} still does not resolve to 127.0.0.1. Switch DNS (for example to 1.1.1.1) or check the Windows hosts file, then try again.",
+        crate::deceive::LOCALHOST_DOMAIN
+    )))
+}
+
+pub(crate) fn download_icon(id: u32) -> io::Result<Vec<u8>> {
     let versions = http_get(ICON_HOST, 443, "/api/versions.json", None, 64 * 1024)?;
     let versions: Vec<String> = serde_json::from_slice(&versions)
         .map_err(|_| io::Error::other("Invalid public icon version list."))?;
@@ -972,36 +1385,42 @@ fn update_avatar(store: &Store, name: &str, icon: Option<u32>, clear_previous: b
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
     League,
+    Tft,
     Valorant,
 }
 impl Product {
     pub fn args(self) -> &'static [&'static str] {
         match self {
             Self::League => LEAGUE_ARGS,
+            Self::Tft => TFT_ARGS,
             Self::Valorant => VALORANT_ARGS,
         }
     }
     fn process(self) -> &'static str {
         match self {
             Self::League => "LeagueClient",
+            Self::Tft => "TFTClient-Win64-Shipping",
             Self::Valorant => "VALORANT-Win64-Shipping",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::League => "League",
+            Self::Tft => "TFT",
             Self::Valorant => "Valorant",
         }
     }
     fn key(self) -> &'static str {
         match self {
             Self::League => "league",
+            Self::Tft => "tft",
             Self::Valorant => "valorant",
         }
     }
     fn from_key(key: &str) -> Option<Self> {
         match key {
             "league" => Some(Self::League),
+            "tft" => Some(Self::Tft),
             "valorant" => Some(Self::Valorant),
             _ => None,
         }
@@ -1145,6 +1564,12 @@ fn processes(names: &[&str]) -> io::Result<Vec<(u32, String)>> {
     Ok(found)
 }
 
+pub(crate) fn any_riot_process_running() -> bool {
+    processes(RIOT_PROCESSES)
+        .map(|found| !found.is_empty())
+        .unwrap_or(false)
+}
+
 fn close_processes() -> io::Result<()> {
     log::debug!("processes.close.begin timeout_seconds=10");
     let result = close_processes_with(
@@ -1243,8 +1668,8 @@ fn close_processes_with(
     }
 }
 
-fn spawn_client(path: PathBuf, args: &[&str]) -> io::Result<()> {
-    // Arguments are only our fixed product flags, never credentials.
+fn spawn_client(path: PathBuf, args: &[String]) -> io::Result<()> {
+    // Arguments are only fixed product flags and the local proxy URL, never credentials.
     log::info!("client.spawn path={} args={args:?}", path.display());
     let child = Command::new(path)
         .args(args)
@@ -1252,6 +1677,14 @@ fn spawn_client(path: PathBuf, args: &[&str]) -> io::Result<()> {
         .spawn()?;
     log::debug!("client.spawned pid={}", child.id());
     Ok(())
+}
+
+fn launch_args(product: Product, offline_port: Option<u16>) -> Vec<String> {
+    let mut args: Vec<String> = product.args().iter().map(|arg| (*arg).to_owned()).collect();
+    if let Some(port) = offline_port {
+        args.push(format!("--client-config-url=http://127.0.0.1:{port}"));
+    }
+    args
 }
 
 #[derive(Clone)]
@@ -1268,6 +1701,7 @@ pub enum Operation {
         queue: Option<LeagueQueue>,
         roles: LeagueRoles,
         start_queue: bool,
+        join: Option<LeagueJoin>,
     },
     Resume {
         name: String,
@@ -1338,7 +1772,7 @@ pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
         );
         return (None, Some(warning));
     }
-    for product in [Product::League, Product::Valorant] {
+    for product in [Product::League, Product::Tft, Product::Valorant] {
         if running(product) {
             if let Ok(active_name) = current_account_name()
                 && let Ok(Some(profile)) = store.existing(&active_name)
@@ -1530,7 +1964,12 @@ fn track_and_backup(
     }
 }
 
-pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Result<String> {
+pub fn execute(
+    store: &Store,
+    operation: Operation,
+    stop: &AtomicBool,
+    progress: impl Fn(String, bool),
+) -> io::Result<String> {
     let started = Instant::now();
     let action = match &operation {
         Operation::Save { .. } => "save",
@@ -1627,14 +2066,43 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
             queue,
             roles,
             start_queue,
+            join,
         } => {
             store.profile(&name)?;
+            if let Some(target) = &join {
+                party_join_path(&target.party_id)?;
+                if product != Product::League
+                    || queue.is_some()
+                    || start_queue
+                    || target.puuid.is_empty()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "A friend lobby join requires a League launch without queue setup.",
+                    ));
+                }
+            }
             log::info!("game.launch profile={name:?} product={}", product.label());
             let client = client_path()?;
+            let offline = store.appear_offline()?;
+            let deceive_session = if offline {
+                ensure_localhost_resolution()?;
+                let cache = store
+                    .root
+                    .parent()
+                    .ok_or_else(|| io::Error::other("Profile storage has no parent."))?
+                    .join("Deceive");
+                Some(crate::deceive::Session::start(&cache)?)
+            } else {
+                None
+            };
+            let offline_port = deceive_session
+                .as_ref()
+                .map(crate::deceive::Session::config_port);
             close_processes()?;
             store.swap_in(&name)?;
             store.set_active_launch(&name, product.key())?;
-            if let Err(error) = spawn_client(client, product.args()) {
+            if let Err(error) = spawn_client(client, &launch_args(product, offline_port)) {
                 clear_active_launch(store);
                 return Err(error);
             }
@@ -1667,6 +2135,26 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
             }
             log::info!("game.started process={}", product.process());
             let mut queue_error = None;
+            if let Some(target) = join {
+                progress(
+                    format!(
+                        "League started as {name}. Waiting for the client to join {}'s lobby…",
+                        target.friend
+                    ),
+                    false,
+                );
+                match join_league_friend(&name, &target, stop) {
+                    Ok(message) => progress(message, false),
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    Err(error) => {
+                        let message = format!(
+                            "{error} League remains open and tracked; the profile will be backed up on exit."
+                        );
+                        progress(message, true);
+                        queue_error = Some(error.to_string());
+                    }
+                }
+            }
             if let Some(queue) = queue
                 && product == Product::League
             {
@@ -1689,6 +2177,12 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
         Operation::Resume { name, product } => {
             store.profile(&name)?;
             log::info!("game.resume profile={name:?} product={}", product.label());
+            if store.appear_offline().unwrap_or(false) {
+                log::warn!(
+                    "game.resume.offline_unavailable profile={name:?} product={}",
+                    product.label()
+                );
+            }
             track_and_backup(store, &name, product, None, stop)
         }
     })();
@@ -1708,6 +2202,48 @@ pub fn execute(store: &Store, operation: Operation, stop: &AtomicBool) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friend_lobby_join_revalidates_identity_and_party() {
+        let target = LeagueJoin {
+            friend: "Alpha".into(),
+            puuid: "friend-a".into(),
+            party_id: "party-a".into(),
+        };
+        let friends = serde_json::json!([{
+            "puuid": "friend-a", "availability": "chat",
+            "lol": { "ptyType": "open", "gameStatus": "outOfGame", "pty": r#"{"partyId":"party-a"}"# }
+        }]);
+        assert!(friend_party(&serde_json::to_vec(&friends).unwrap(), &target).unwrap());
+        for changed in [
+            serde_json::json!([]),
+            serde_json::json!([{ "puuid": "someone-else", "lol": friends[0]["lol"] }]),
+            serde_json::json!([{ "puuid": "friend-a", "availability": "offline", "lol": friends[0]["lol"] }]),
+            serde_json::json!([{ "puuid": "friend-a", "lol": { "ptyType":"closed", "pty": r#"{"partyId":"party-a"}"# } }]),
+            serde_json::json!([{ "puuid": "friend-a", "lol": { "pty": r#"{"partyId":"party-b"}"# } }]),
+        ] {
+            assert!(!friend_party(&serde_json::to_vec(&changed).unwrap(), &target).unwrap());
+        }
+        assert!(friend_party(b"malformed", &target).is_err());
+        assert!(friend_party(b"{}", &target).is_err());
+        assert_eq!(
+            party_join_path("party-a").unwrap(),
+            "/lol-lobby/v2/party/party-a/join"
+        );
+        for id in [
+            "",
+            "../lobby",
+            "id#fragment",
+            "id?query",
+            "id/path",
+            "id\r\n",
+        ] {
+            assert!(party_join_path(id).is_err());
+        }
+        assert!(joined_party(br#"{"partyId":"party-a"}"#, "party-a"));
+        assert!(!joined_party(br#"{"partyId":"party-b"}"#, "party-a"));
+        assert!(!joined_party(b"null", "party-a"));
+    }
 
     #[test]
     fn avatar_metadata_and_lockfile_are_validated_without_echoing_secrets() {
@@ -1854,18 +2390,59 @@ mod tests {
 
     #[test]
     fn league_queue_lobby_payloads_use_known_queue_ids() {
-        assert_eq!(LeagueQueue::ALL.map(LeagueQueue::id), [420, 440, 450, 1700]);
+        let all = [
+            LeagueQueue::SoloDuo,
+            LeagueQueue::Flex,
+            LeagueQueue::Normal,
+            LeagueQueue::Swiftplay,
+            LeagueQueue::AramMayhem,
+            LeagueQueue::Arena,
+        ];
+        assert_eq!(all.map(LeagueQueue::id), [420, 440, 430, 480, 2400, 1700]);
         assert_eq!(
-            LeagueQueue::ALL.map(LeagueQueue::label),
-            ["SOLO/DUO", "FLEX", "ARAM", "ARENA"]
+            all.map(LeagueQueue::label),
+            [
+                "SOLO/DUO",
+                "FLEX",
+                "NORMAL",
+                "SWIFTPLAY",
+                "ARAM MAYHEM",
+                "ARENA"
+            ]
         );
-        for queue in LeagueQueue::ALL {
+        assert_eq!(
+            LeagueQueue::options(None)
+                .iter()
+                .copied()
+                .map(LeagueQueue::id)
+                .collect::<Vec<_>>(),
+            [420, 440, 2400, 1700]
+        );
+        assert_eq!(
+            LeagueQueue::options(Some(29))
+                .iter()
+                .copied()
+                .map(LeagueQueue::id)
+                .collect::<Vec<_>>(),
+            [430, 480, 2400, 1700]
+        );
+        assert_eq!(
+            LeagueQueue::options(Some(30))
+                .iter()
+                .copied()
+                .map(LeagueQueue::id)
+                .collect::<Vec<_>>(),
+            [420, 440, 2400, 1700]
+        );
+        for queue in all {
             let value: serde_json::Value = serde_json::from_str(&queue_lobby_body(queue)).unwrap();
             assert_eq!(value["queueId"], queue.id());
         }
         assert!(LeagueQueue::SoloDuo.uses_roles());
         assert!(LeagueQueue::Flex.uses_roles());
-        assert!(!LeagueQueue::Aram.uses_roles());
+        assert!(LeagueQueue::Normal.uses_roles());
+        assert!(!LeagueQueue::Swiftplay.uses_roles());
+        assert!(!LeagueQueue::AramMayhem.uses_roles());
         assert!(!LeagueQueue::Arena.uses_roles());
         assert_eq!(
             LeagueRole::ALL.map(LeagueRole::label),
@@ -1918,6 +2495,29 @@ mod tests {
         assert!(json_true(b"true"));
         for payload in [&b"false"[..], &b"1"[..], &b"\"true\""[..], &b"not json"[..]] {
             assert!(!json_true(payload));
+        }
+    }
+
+    #[test]
+    fn https_get_status_rejects_header_injection_before_request() {
+        for (name, value) in [
+            ("Bad Header", "value"),
+            ("X-Test", "value\r\nInjected: 1"),
+            ("X-Test", "value\nInjected: 1"),
+            ("", "value"),
+        ] {
+            let result = https_get_status(
+                "127.0.0.1",
+                9,
+                "/",
+                &[(name.to_owned(), value.to_owned())],
+                1024,
+            );
+            assert_eq!(
+                result.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{name:?}"
+            );
         }
     }
 
@@ -2021,6 +2621,14 @@ mod tests {
             ]
         );
         assert_eq!(
+            Product::Tft.args(),
+            [
+                "--launch-product=teamfighttactics",
+                "--launch-patchline=live",
+                "--allow-direct-launch"
+            ]
+        );
+        assert_eq!(
             Product::Valorant.args(),
             [
                 "--launch-product=valorant",
@@ -2029,10 +2637,113 @@ mod tests {
             ]
         );
         assert_eq!(Product::League.process(), "LeagueClient");
+        assert_eq!(Product::Tft.process(), "TFTClient-Win64-Shipping");
         assert_eq!(Product::Valorant.process(), "VALORANT-Win64-Shipping");
-        for product in [Product::League, Product::Valorant] {
+        for product in [Product::League, Product::Tft, Product::Valorant] {
             assert_eq!(Product::from_key(product.key()), Some(product));
         }
         assert_eq!(Product::from_key("other"), None);
+    }
+
+    #[test]
+    fn launch_arguments_add_local_proxy_only_when_offline() {
+        for product in [Product::League, Product::Tft, Product::Valorant] {
+            assert_eq!(
+                launch_args(product, None),
+                product
+                    .args()
+                    .iter()
+                    .map(|arg| (*arg).to_owned())
+                    .collect::<Vec<_>>()
+            );
+            let args = launch_args(product, Some(54321));
+            assert_eq!(args.len(), product.args().len() + 1);
+            assert_eq!(
+                args.last().unwrap(),
+                "--client-config-url=http://127.0.0.1:54321"
+            );
+            assert!(
+                args.iter()
+                    .all(|arg| !arg.contains("token") && !arg.contains("password"))
+            );
+        }
+    }
+
+    #[test]
+    fn request_headers_replace_the_default_content_type_once() {
+        let (agent, headers) = request_headers(&[]).unwrap();
+        assert_eq!(agent, "qSwitch/0.1");
+        assert_eq!(headers, "Content-Type: application/json\r\n");
+
+        let (agent, headers) = request_headers(&[
+            (
+                "Content-Type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ),
+            ("User-Agent".to_owned(), "qSwitch-test".to_owned()),
+            ("Authorization".to_owned(), "Bearer x".to_owned()),
+        ])
+        .unwrap();
+        assert_eq!(agent, "qSwitch-test");
+        assert_eq!(headers.matches("Content-Type:").count(), 1);
+        assert_eq!(
+            headers,
+            "Content-Type: application/x-www-form-urlencoded\r\nAuthorization: Bearer x\r\n"
+        );
+        assert!(request_headers(&[("Bad\r\nName".to_owned(), "x".to_owned())]).is_err());
+    }
+
+    #[test]
+    fn hosts_entry_is_added_once_and_conflicts_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = "deceive-localhost.example";
+        let path = dir.path().join("hosts");
+        fs::write(&path, "127.0.0.1 localhost\r\n# comment\r\n").unwrap();
+        ensure_hosts_entry(&path, domain).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "127.0.0.1 localhost\r\n# comment\r\n127.0.0.1 deceive-localhost.example\r\n"
+        );
+        ensure_hosts_entry(&path, domain).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().matches(domain).count(),
+            1
+        );
+
+        let no_newline = dir.path().join("hosts-no-newline");
+        fs::write(&no_newline, "127.0.0.1 localhost").unwrap();
+        ensure_hosts_entry(&no_newline, domain).unwrap();
+        assert_eq!(
+            fs::read_to_string(&no_newline).unwrap(),
+            "127.0.0.1 localhost\r\n127.0.0.1 deceive-localhost.example\r\n"
+        );
+
+        let existing = dir.path().join("hosts-existing");
+        fs::write(
+            &existing,
+            "127.0.0.1 DECEIVE-LOCALHOST.EXAMPLE # already present\n",
+        )
+        .unwrap();
+        ensure_hosts_entry(&existing, domain).unwrap();
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "127.0.0.1 DECEIVE-LOCALHOST.EXAMPLE # already present\n"
+        );
+
+        let conflict = dir.path().join("hosts-conflict");
+        fs::write(&conflict, "127.0.0.2 deceive-localhost.example\n").unwrap();
+        let error = ensure_hosts_entry(&conflict, domain).unwrap_err();
+        assert!(error.to_string().contains("127.0.0.2"));
+        assert_eq!(
+            fs::read_to_string(&conflict).unwrap(),
+            "127.0.0.2 deceive-localhost.example\n"
+        );
+
+        let missing = dir.path().join("hosts-missing");
+        ensure_hosts_entry(&missing, domain).unwrap();
+        assert_eq!(
+            fs::read_to_string(&missing).unwrap(),
+            "127.0.0.1 deceive-localhost.example\r\n"
+        );
     }
 }

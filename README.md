@@ -1,7 +1,8 @@
 # qSwitch
 
-A native Windows app for saving Riot Client sessions and launching League or
-Valorant under a saved account. Built with Rust 2024 and GPUI 0.3.x.
+A native Windows app for saving Riot Client sessions and launching League,
+Teamfight Tactics (TFT), or Valorant under a saved account. Built with Rust
+2024 and GPUI 0.3.x.
 
 Run `cargo run` from this folder. Build a distributable executable with
 `cargo build --release`; the result is `target/release/qswitch.exe`.
@@ -54,11 +55,13 @@ numeric level is stored; the session response and tokens are never logged or
 saved.
 
 Launching closes Riot processes, swaps the selected session in, and tracks the
-game until it exits. Keep qSwitch open until its backup finishes. League
-launches (and League **CHANGE ACCOUNT**) first ask whether to enter a Solo/Duo,
-Flex, ARAM, or Arena lobby, with two role-icon squares (primary and secondary)
+game until it exits. Keep qSwitch open until its backup finishes. TFT and
+Valorant launch directly. League launches (and League **CHANGE ACCOUNT**) first
+offer **CLIENT ONLY** to open League without creating a lobby, or ask whether to enter a Solo/Duo,
+Flex, ARAM Mayhem, or Arena lobby, with two role-icon squares (primary and secondary)
 on the left of the queue buttons. Clicking a role square reveals all six League
-roles; choosing a role already in the other slot swaps them. Once League is
+roles; choosing a role already in the other slot swaps them. **CLIENT ONLY** ignores
+the matchmaking checkbox and still tracks League and backs up the account on exit. Once League is
 loaded, qSwitch creates that lobby and applies the selected roles for Solo/Duo
 and Flex. Check **START THE QUEUE** in that dialog to also start matchmaking; it is
 unchecked by default. You still accept the ready check yourself. If queue
@@ -73,6 +76,36 @@ normal window closure during operations; forced termination, Windows shutdown,
 or a crash can still prevent backup. A game that has not started within three
 minutes produces an error; check login prompts or updates in Riot Client.
 
+Favourite friends with an open League party show a play button labelled with the lobby type (for example **Flex** or **Duo**) beside remove. Clicking it
+launches League under the account shown below that favourite's name, waits for
+the client to be ready, and joins the same party without creating a lobby or
+starting matchmaking. Legacy favourites with no source account use the active
+roster's account. Lobby details come from the active account's live roster and
+are checked again in the launched client. If the party closes, fills, or changes
+while League starts, qSwitch reports the failure and continues tracking and
+backing up the account normally. The live join flow still needs manual verification.
+
+A bottom-right **Appear as offline** switch, persisted in
+`%APPDATA%\qSwitch\appear-offline.txt`, makes future launches use a
+Deceive-style local proxy. When it is on, League, TFT, Valorant and
+**CHANGE ACCOUNT** launches start qSwitch's in-process config and TLS chat proxy
+before swapping sessions, then pass `--client-config-url` to Riot Client. The
+proxy rewrites Riot's chat host, port and affinities to localhost and rewrites
+the Riot Client's outgoing presence stanzas so the account appears offline (no
+online status or game presence). qSwitch implements this in Rust and never
+downloads or runs `Deceive.exe`. It fetches Deceive's public proxy certificate
+from `https://mln.cx/deceive/localhost.pfx` over HTTPS on first use or when the
+cached certificate is old, storing it under `%APPDATA%\qSwitch\Deceive`. The
+proxy requires `deceive-localhost.molenzwiebel.xyz` to resolve to `127.0.0.1`.
+When it does not, enabling **Appear as offline** or launching with it enabled
+shows a Windows administrator prompt and qSwitch adds
+`127.0.0.1 deceive-localhost.molenzwiebel.xyz` to the Windows hosts file (and
+flushes DNS) automatically. Cancel the prompt to leave the hosts file unchanged
+and abort before closing Riot processes or swapping `Data`; you can also switch
+DNS or add the entry manually. The proxy stops when the tracked game ends. A game
+already running when qSwitch reopens cannot be moved behind the proxy, so
+resumed tracking only backs up the session.
+
 The app-drawn title strip contains Minimize, Maximize/Restore and Close controls.
 Drag the label area to move the window, or double-click it to maximize/restore.
 The Close control uses the same operation/backup guard as normal Windows closure.
@@ -85,7 +118,7 @@ cursor. It is capped at 30 FPS, pauses while the window is minimized or inactive
 and is skipped when Windows reduced motion is enabled. Set
 `particles::ENABLED = false` in `src/particles.rs` to remove it entirely.
 
-The top-right profile caption shows the app version (`03 SAVED · v0.3.0`). At
+The top-right profile caption shows the app version (`SAME PLAYER · v0.4.0`). At
 startup qSwitch checks the public GitHub Releases API for the latest release. If
 a newer version exists, an update banner offers **Open release** (opens the
 release page in the default browser) or **Later**. The check sends no profile or
@@ -93,8 +126,11 @@ session data, and failures or offline starts are ignored silently.
 
 Profiles are stored in the user's Windows Roaming AppData under
 `qSwitch/Profiles`. They contain live session credentials: keep this folder
-private. No session data is sent over the network by qSwitch. Interrupted copy
-transactions may leave `.qswitch-txn-*` directories next to a target; these
+private. qSwitch never logs or sends profile files anywhere; when Appear as
+offline is on, its local proxy only forwards the Riot Client's own request
+headers and chat traffic to Riot's config, GeoPas and chat hosts, matching
+Deceive, and never logs those headers, bodies or presence stanzas. Interrupted
+copy transactions may leave `.qswitch-txn-*` directories next to a target; these
 also contain credentials. An unsuccessful replacement retains the previous
 backup, and any rollback failure reports its retained directory for recovery.
 
@@ -113,8 +149,11 @@ game launches require the explicit manual verification in AGENTS.md.
 `.github/workflows/ci.yml` runs the same checks on a Windows runner for pushes,
 pull requests and `v*` tags. Pushing a `v*` tag also builds the release executable
 and creates or updates the GitHub Release with `qswitch.exe` attached. Bump the
-version in `Cargo.toml` first and push the matching tag (for example `0.3.0` and
-`v0.3.0`) so the in-app update check compares versions correctly.
+version in `Cargo.toml` first and push the matching tag (for example `0.4.0` and
+`v0.4.0`) so the in-app update check compares versions correctly.
+Add a condensed bullet-point changelog at `.github/release-notes/<tag>.md`; the
+release workflow uses it as the GitHub release description.
+
 The UI follows DESIGN.md and bundles Archivo, Inter, Instrument Serif and Geist
 Mono in `assets/fonts` (SIL Open Font License 1.1; see
 `LICENSES/FONTS-OFL-1.1.txt`). If font registration fails at startup, the app
@@ -129,8 +168,8 @@ Logs record UTC Unix timestamps in milliseconds, elapsed time, thread IDs,
 account-flow actions, process shutdown attempts, session copy/swap/backup
 stages, and errors. Panic logs include source location and a stack trace;
 arbitrary panic payloads and third-party library messages are excluded.
-Session-file contents, passwords, and Riot tokens are never logged. Logs may
-include profile names and local paths. Logging failures appear in the console
+Session-file contents, passwords, Riot tokens, and offline-proxy request headers/bodies/presence are
+never logged. Logs may include profile names and local paths. Logging failures appear in the console
 and do not abort account operations. Release builds compile logging out and
 do not create these files. Existing logs remain until rotated or removed.
 

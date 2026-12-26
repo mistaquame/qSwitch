@@ -52,6 +52,24 @@ fn path_error(action: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Favourite {
+    pub name: String,
+    /// Profile the friend was favourited from; `None` for legacy plain-name lines.
+    pub profile: Option<String>,
+}
+
+fn validate_friend(input: &str) -> io::Result<String> {
+    if input.chars().any(char::is_control) {
+        return Err(invalid("Friend names cannot contain control characters."));
+    }
+    let name = input.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(invalid("Friend names must be 1 to 120 characters."));
+    }
+    Ok(name.to_owned())
+}
+
 pub fn validate_note(input: &str) -> io::Result<String> {
     if input.chars().any(char::is_control) {
         return Err(invalid("Profile notes cannot contain control characters."));
@@ -589,6 +607,131 @@ impl Store {
         write_atomic(&self.order_path()?, names.join("\n").as_bytes())
     }
 
+    fn active_profile_path(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("active-profile.txt"))
+    }
+
+    pub fn active_profile(&self) -> io::Result<Option<String>> {
+        let path = self.active_profile_path()?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 256 {
+            return Err(invalid("Invalid selected profile setting."));
+        }
+        let name = fs::read_to_string(&path)?.trim().to_owned();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        // Deletion clears this file explicitly, so a name that is only missing
+        // because a swap renamed the folder aside must keep the selection.
+        validate_name(&name).map(Some)
+    }
+
+    pub fn set_active_profile(&self, name: &str) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Cannot select a missing profile."))?;
+        write_atomic(&self.active_profile_path()?, name.as_bytes())
+    }
+
+    pub fn clear_active_profile(&self) -> io::Result<()> {
+        match fs::remove_file(self.active_profile_path()?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn favourites_path(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("favourites.txt"))
+    }
+
+    pub fn favourites(&self) -> io::Result<Vec<Favourite>> {
+        let path = self.favourites_path()?;
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 32 * 1024 {
+            return Err(invalid("Invalid favourites file."));
+        }
+        let mut favourites: Vec<Favourite> = Vec::new();
+        for line in fs::read_to_string(&path)?.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (name, profile) = match line.split_once('\t') {
+                Some((name, profile)) => (validate_friend(name)?, Some(validate_name(profile)?)),
+                None => (validate_friend(line)?, None),
+            };
+            if !favourites
+                .iter()
+                .any(|known| known.name.eq_ignore_ascii_case(&name))
+            {
+                favourites.push(Favourite { name, profile });
+            }
+        }
+        Ok(favourites)
+    }
+
+    pub fn save_favourites(&self, favourites: &[Favourite]) -> io::Result<()> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for favourite in favourites {
+            let name = validate_friend(&favourite.name)?;
+            if names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            lines.push(match &favourite.profile {
+                Some(profile) => format!("{name}\t{}", validate_name(profile)?),
+                None => name.clone(),
+            });
+            names.push(name);
+        }
+        write_atomic(&self.favourites_path()?, lines.join("\n").as_bytes())
+    }
+
+    fn appear_offline_path(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("appear-offline.txt"))
+    }
+
+    pub fn appear_offline(&self) -> io::Result<bool> {
+        let path = self.appear_offline_path()?;
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let meta = metadata(&path)?;
+        if !meta.is_file() || meta.len() > 8 {
+            return Err(invalid("Invalid Appear as offline setting."));
+        }
+        match fs::read_to_string(&path)?.trim() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => Err(invalid("Invalid Appear as offline setting.")),
+        }
+    }
+
+    pub fn set_appear_offline(&self, enabled: bool) -> io::Result<()> {
+        write_atomic(
+            &self.appear_offline_path()?,
+            if enabled { &b"on"[..] } else { &b"off"[..] },
+        )
+    }
+
     fn active_launch_path(&self) -> io::Result<PathBuf> {
         Ok(self
             .root
@@ -601,7 +744,7 @@ impl Store {
         let name = self
             .existing(name)?
             .ok_or_else(|| invalid("Cannot track a missing profile."))?;
-        if !matches!(product, "league" | "valorant") {
+        if !matches!(product, "league" | "tft" | "valorant") {
             return Err(invalid("Invalid active product."));
         }
         write_atomic(
@@ -624,7 +767,7 @@ impl Store {
         let (Some(product), Some(name), None) = (lines.next(), lines.next(), lines.next()) else {
             return Err(invalid("Invalid active launch marker."));
         };
-        if !matches!(product, "league" | "valorant") {
+        if !matches!(product, "league" | "tft" | "valorant") {
             return Err(invalid("Invalid active launch marker."));
         }
         Ok(Some((product.to_owned(), validate_name(name)?)))
@@ -694,6 +837,15 @@ impl Store {
         }
         if let Err(error) = self.clear_profile_note(canonical_name) {
             log::warn!("note.delete.failed profile={name:?} error={error}");
+        }
+        if self
+            .active_profile()
+            .ok()
+            .flatten()
+            .is_some_and(|active| active.eq_ignore_ascii_case(canonical_name))
+            && let Err(error) = self.clear_active_profile()
+        {
+            log::warn!("profile.active.clear.failed profile={name:?} error={error}");
         }
         Ok(())
     }
@@ -854,11 +1006,13 @@ mod tests {
         let (_temp, store) = setup();
         store.save("Main", false).unwrap();
         assert_eq!(store.active_launch().unwrap(), None);
-        store.set_active_launch("main", "league").unwrap();
-        assert_eq!(
-            store.active_launch().unwrap(),
-            Some(("league".into(), "Main".into()))
-        );
+        for product in ["league", "tft", "valorant"] {
+            store.set_active_launch("main", product).unwrap();
+            assert_eq!(
+                store.active_launch().unwrap(),
+                Some((product.into(), "Main".into()))
+            );
+        }
         assert!(!store.root.join("Main/active-launch.txt").exists());
         assert!(!store.active.join("active-launch.txt").exists());
         assert!(store.set_active_launch("Main", "other").is_err());
@@ -868,6 +1022,103 @@ mod tests {
         store.clear_active_launch().unwrap();
         store.clear_active_launch().unwrap();
         assert_eq!(store.active_launch().unwrap(), None);
+    }
+
+    #[test]
+    fn appear_offline_setting_defaults_off_and_round_trips() {
+        let (_temp, store) = setup();
+        assert!(!store.appear_offline().unwrap());
+        store.set_appear_offline(true).unwrap();
+        assert!(store.appear_offline().unwrap());
+        assert_eq!(
+            fs::read_to_string(store.root.parent().unwrap().join("appear-offline.txt")).unwrap(),
+            "on"
+        );
+        store.set_appear_offline(false).unwrap();
+        assert!(!store.appear_offline().unwrap());
+        fs::write(store.appear_offline_path().unwrap(), "maybe").unwrap();
+        assert!(store.appear_offline().is_err());
+    }
+
+    #[test]
+    fn favourites_round_trip_with_source_account_and_legacy_lines() {
+        let (_temp, store) = setup();
+        let favourites = vec![
+            Favourite {
+                name: "Alice".into(),
+                profile: Some("Main".into()),
+            },
+            Favourite {
+                name: "Bob".into(),
+                profile: None,
+            },
+            Favourite {
+                name: "alice".into(),
+                profile: Some("Other".into()),
+            },
+        ];
+        store.save_favourites(&favourites).unwrap();
+        assert_eq!(
+            fs::read_to_string(store.favourites_path().unwrap()).unwrap(),
+            "Alice\tMain\nBob"
+        );
+        assert_eq!(
+            store.favourites().unwrap(),
+            vec![
+                Favourite {
+                    name: "Alice".into(),
+                    profile: Some("Main".into()),
+                },
+                Favourite {
+                    name: "Bob".into(),
+                    profile: None,
+                },
+            ]
+        );
+        assert!(
+            store
+                .save_favourites(&[Favourite {
+                    name: "Bad\nName".into(),
+                    profile: None,
+                }])
+                .is_err()
+        );
+        assert!(
+            store
+                .save_favourites(&[Favourite {
+                    name: "Ok".into(),
+                    profile: Some("../escape".into()),
+                }])
+                .is_err()
+        );
+        fs::write(store.favourites_path().unwrap(), "Alice\tbad/profile\n").unwrap();
+        assert!(store.favourites().is_err());
+    }
+
+    #[test]
+    fn active_profile_selection_persists_and_clears_on_delete() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        store.save("Smurf", false).unwrap();
+        assert_eq!(store.active_profile().unwrap(), None);
+        store.set_active_profile("smurf").unwrap();
+        assert_eq!(store.active_profile().unwrap().as_deref(), Some("Smurf"));
+        assert!(store.set_active_profile("Missing").is_err());
+        store.delete("Smurf").unwrap();
+        assert_eq!(store.active_profile().unwrap(), None);
+    }
+
+    #[test]
+    fn active_profile_selection_survives_swap_staging_window() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        store.set_active_profile("Main").unwrap();
+        let profile = store.root.join("Main");
+        let staging = store.root.join(".qswitch-txn-0-0");
+        fs::rename(&profile, &staging).unwrap();
+        assert_eq!(store.active_profile().unwrap().as_deref(), Some("Main"));
+        fs::rename(&staging, &profile).unwrap();
+        assert_eq!(store.active_profile().unwrap().as_deref(), Some("Main"));
     }
 
     #[test]

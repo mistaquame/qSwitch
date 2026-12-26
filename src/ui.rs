@@ -703,8 +703,8 @@ impl Focusable for TextInput {
 }
 
 use crate::{
-    particles,
-    profiles::{Store, validate_note},
+    chat, particles,
+    profiles::{Favourite, Store, validate_note},
     riot::{self, AvailableUpdate, LeagueQueue, LeagueRole, LeagueRoles, Operation, Product},
 };
 
@@ -718,13 +718,18 @@ enum UiAction {
     Delete(String),
     Launch(String, Product),
     ChangeAccount(String, Product),
-    ChooseQueue(LeagueQueue),
+    ChooseQueue(Option<LeagueQueue>),
     ToggleRolePicker(RoleSlot),
     PickRole(RoleSlot, LeagueRole),
     ToggleStartQueue,
     EditNote(String),
     SaveNote,
+    OpenFavourites,
+    AddFavourite(String),
+    RemoveFavourite(String),
+    JoinFavourite(String),
     ToggleTheme,
+    ToggleAppearOffline,
     Confirm,
     Cancel,
     OpenRelease,
@@ -741,9 +746,23 @@ enum RoleSlot {
 struct QueuePrompt {
     name: String,
     change: bool,
+    level: Option<u32>,
     start_queue: bool,
     roles: LeagueRoles,
     role_picker: Option<RoleSlot>,
+}
+
+impl QueuePrompt {
+    fn launch(&self, queue: Option<LeagueQueue>) -> Operation {
+        Operation::Launch {
+            name: self.name.clone(),
+            product: Product::League,
+            queue,
+            roles: self.roles,
+            start_queue: queue.is_some() && self.start_queue,
+            join: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -779,6 +798,7 @@ enum ButtonKind {
     Danger,
     DangerOutline,
     League,
+    Tft,
     Valorant,
 }
 
@@ -806,10 +826,10 @@ struct AppHue {
     ink_dark: u32,
 }
 
-const LOGO_MARK: u32 = 0x4e7bfb;
 const ON_HUE: u32 = 0x000000;
-// Brightened League of Legends logo blue and VALORANT logo red.
+// League logo blue, Teamfight Tactics yellow, and VALORANT logo red.
 const LEAGUE_BLUE: u32 = 0x2ea5fa;
+const TFT_YELLOW: u32 = 0xdac604;
 const VALORANT_RED: u32 = 0xff4655;
 const BRAND_INK: u32 = 0x101014;
 
@@ -861,6 +881,7 @@ pub(crate) struct Theme {
     ink: u32,
     ink_strong: u32,
     pub(crate) accent: u32,
+    favourites_particles: u32,
     accent_ink: u32,
     invert_bg: u32,
     invert_fg: u32,
@@ -879,6 +900,7 @@ impl Theme {
                 ink: 0xf2f1ee,
                 ink_strong: 0xffffff,
                 accent: 0x2d81ff,
+                favourites_particles: 0xf26b1d,
                 accent_ink: 0x74aaff,
                 invert_bg: 0xffffff,
                 invert_fg: 0x0b0b0c,
@@ -894,6 +916,7 @@ impl Theme {
                 ink: 0x101014,
                 ink_strong: 0x000000,
                 accent: 0x2d81ff,
+                favourites_particles: 0xf26b1d,
                 accent_ink: 0x1659c4,
                 invert_bg: 0x101014,
                 invert_fg: 0xf2f1ee,
@@ -1008,6 +1031,17 @@ fn riot_id_parts(name: &str) -> (&str, Option<&str>) {
     }
 }
 
+const PRESENCE_ONLINE: u32 = 0x3fbf6f;
+
+fn presence_dot(online: Option<bool>, t: Theme) -> gpui::Div {
+    let color = match online {
+        Some(true) => rgb(PRESENCE_ONLINE),
+        Some(false) => t.faint(),
+        None => t.line_strong(),
+    };
+    div().size(px(8.)).flex_shrink_0().rounded_full().bg(color)
+}
+
 fn hud_label(text: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
     div()
         .font_family(font_mono())
@@ -1021,41 +1055,30 @@ fn decode_role_icon(bytes: &[u8]) -> Arc<RenderImage> {
     let mut data = image::load_from_memory(bytes)
         .expect("embedded role icon should decode")
         .into_rgba8();
-    // GPUI render images are BGRA.
+    // Role icons are colorless: desaturate to Rec. 601 luma, then swap to GPUI's BGRA.
     for pixel in data.as_chunks_mut::<4>().0 {
+        let luma = (0.299 * f32::from(pixel[0])
+            + 0.587 * f32::from(pixel[1])
+            + 0.114 * f32::from(pixel[2]))
+        .round() as u8;
+        pixel[0] = luma;
+        pixel[1] = luma;
+        pixel[2] = luma;
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new([image::Frame::new(data)]))
 }
 
-fn role_icon(role: LeagueRole, blue: bool) -> Arc<RenderImage> {
-    static ICONS: OnceLock<[(Arc<RenderImage>, Arc<RenderImage>); 6]> = OnceLock::new();
+fn role_icon(role: LeagueRole) -> Arc<RenderImage> {
+    static ICONS: OnceLock<[Arc<RenderImage>; 6]> = OnceLock::new();
     let icons = ICONS.get_or_init(|| {
         [
-            (
-                decode_role_icon(include_bytes!("role-icons/top.png")),
-                decode_role_icon(include_bytes!("role-icons/top-blue.png")),
-            ),
-            (
-                decode_role_icon(include_bytes!("role-icons/jungle.png")),
-                decode_role_icon(include_bytes!("role-icons/jungle-blue.png")),
-            ),
-            (
-                decode_role_icon(include_bytes!("role-icons/middle.png")),
-                decode_role_icon(include_bytes!("role-icons/middle-blue.png")),
-            ),
-            (
-                decode_role_icon(include_bytes!("role-icons/bottom.png")),
-                decode_role_icon(include_bytes!("role-icons/bottom-blue.png")),
-            ),
-            (
-                decode_role_icon(include_bytes!("role-icons/utility.png")),
-                decode_role_icon(include_bytes!("role-icons/utility-blue.png")),
-            ),
-            (
-                decode_role_icon(include_bytes!("role-icons/fill.png")),
-                decode_role_icon(include_bytes!("role-icons/fill-blue.png")),
-            ),
+            decode_role_icon(include_bytes!("role-icons/top.png")),
+            decode_role_icon(include_bytes!("role-icons/jungle.png")),
+            decode_role_icon(include_bytes!("role-icons/middle.png")),
+            decode_role_icon(include_bytes!("role-icons/bottom.png")),
+            decode_role_icon(include_bytes!("role-icons/utility.png")),
+            decode_role_icon(include_bytes!("role-icons/fill.png")),
         ]
     });
     let index = match role {
@@ -1066,12 +1089,7 @@ fn role_icon(role: LeagueRole, blue: bool) -> Arc<RenderImage> {
         LeagueRole::Support => 4,
         LeagueRole::Fill => 5,
     };
-    let (gold, blue_icon) = &icons[index];
-    if blue {
-        blue_icon.clone()
-    } else {
-        gold.clone()
-    }
+    icons[index].clone()
 }
 
 fn icon(kind: Icon, size: f32) -> impl IntoElement {
@@ -1278,8 +1296,9 @@ fn launch_button(
         )
     } else {
         let (label, icon) = match product {
-            Product::League => ("LAUNCH LEAGUE", Icon::Play),
-            Product::Valorant => ("LAUNCH VALORANT", Icon::Play),
+            Product::League => ("LEAGUE", Icon::Play),
+            Product::Tft => ("TFT", Icon::Play),
+            Product::Valorant => ("VALORANT", Icon::Play),
         };
         (
             UiAction::Launch(name.to_owned(), product),
@@ -1288,6 +1307,80 @@ fn launch_button(
             false,
         )
     }
+}
+
+fn close_warning_text(product: Option<Product>) -> &'static str {
+    match product {
+        Some(Product::League) => "League is running. Close League first.",
+        Some(Product::Tft) => "TFT is running. Close TFT first.",
+        Some(Product::Valorant) => "Valorant is running. Close Valorant first.",
+        None => "qSwitch is still working. Wait for it to finish before closing.",
+    }
+}
+
+fn favourite_uses_active_account(favourite: &Favourite, active: Option<&str>) -> bool {
+    active.is_some_and(|active| {
+        favourite
+            .profile
+            .as_deref()
+            .is_none_or(|source| source.eq_ignore_ascii_case(active))
+    })
+}
+
+fn favourite_presence(
+    favourite: &Favourite,
+    active: Option<&str>,
+    chat_profile: Option<&str>,
+    roster: &chat::Roster,
+) -> Option<bool> {
+    if !favourite_uses_active_account(favourite, active)
+        || !active
+            .zip(chat_profile)
+            .is_some_and(|(active, chat)| active.eq_ignore_ascii_case(chat))
+        || roster.status != Some(chat::Status::Ready)
+    {
+        return None;
+    }
+    let mut matches = roster
+        .friends
+        .iter()
+        .filter(|friend| friend.name.eq_ignore_ascii_case(&favourite.name));
+    let friend = matches.next()?;
+    matches.next().is_none().then_some(friend.online)
+}
+
+fn favourite_join(
+    favourite: &Favourite,
+    roster: &chat::Roster,
+    chat_profile: Option<&str>,
+    profiles: &[String],
+) -> Option<(String, riot::LeagueJoin, &'static str)> {
+    if roster.status != Some(chat::Status::Ready) {
+        return None;
+    }
+    let source = favourite.profile.as_deref().or(chat_profile)?;
+    let profile = profiles
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(source))?;
+    let mut matches = roster
+        .friends
+        .iter()
+        .filter(|friend| friend.name.eq_ignore_ascii_case(&favourite.name));
+    let friend = matches.next()?;
+    // Legacy favourites store only a display name; never guess between duplicate Riot IDs.
+    if matches.next().is_some() || !friend.online {
+        return None;
+    }
+    let party = friend.league_party.as_ref()?;
+    Some((
+        profile.clone(),
+        riot::LeagueJoin {
+            friend: friend.name.clone(),
+            puuid: friend.puuid.clone(),
+            party_id: party.id.clone(),
+        },
+        party.label,
+    ))
 }
 
 fn confirm_meta(operation: &Operation) -> (&'static str, &'static str, Icon, bool) {
@@ -1348,24 +1441,38 @@ pub struct Switcher {
     dialog_primary_focus: FocusHandle,
     store: Option<Store>,
     profiles: Vec<String>,
+    active_profile: Option<String>,
     avatars: HashMap<String, Arc<Path>>,
+    friend_icons: HashMap<(String, String), u32>,
+    icon_images: HashMap<u32, Option<Arc<RenderImage>>>,
     levels: HashMap<String, u32>,
     ranks: HashMap<String, String>,
     notes: HashMap<String, String>,
     particles: Option<Entity<particles::ParticleField>>,
+    favourite_particles: Option<Entity<particles::ParticleField>>,
     input: Entity<TextInput>,
     input_error: Option<String>,
     add_step: AddAccountStep,
     resolved_name: Option<String>,
     note_edit: Option<String>,
+    favourites: Vec<Favourite>,
+    favourites_open: bool,
+    chat: Option<chat::Session>,
+    chat_profile: Option<String>,
+    chat_offline: bool,
+    chat_generation: u64,
+    friend_filter: Entity<TextInput>,
+    roster: chat::Roster,
     queue_prompt: Option<QueuePrompt>,
     pending: Option<(Operation, String)>,
     update: Option<AvailableUpdate>,
     busy: bool,
+    close_warning: bool,
     active_launch: Option<(String, Product)>,
     launch_stop: Option<Arc<AtomicBool>>,
     next_launch: Option<Operation>,
     dark_mode: Option<bool>,
+    appear_offline: bool,
     status: String,
     error: bool,
 }
@@ -1394,9 +1501,45 @@ impl Switcher {
             is_selecting: false,
             theme: None,
         });
+        let friend_filter = cx.new(|cx| TextInput {
+            focus_handle: cx.focus_handle().tab_stop(true),
+            content: "".into(),
+            placeholder: "Filter friends".into(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            last_layout: None,
+            last_bounds: None,
+            is_selecting: false,
+            theme: None,
+        });
         let (store, status, error) = match riot::store() {
             Ok(store) => (Some(store), "Loading profiles…".into(), false),
             Err(error) => (None, error.to_string(), true),
+        };
+        let appear_offline = match store.as_ref().map(Store::appear_offline) {
+            Some(Ok(enabled)) => enabled,
+            Some(Err(error)) => {
+                log::warn!("appear_offline.setting.invalid error={error}");
+                false
+            }
+            None => false,
+        };
+        let active_profile = match store.as_ref().map(Store::active_profile) {
+            Some(Ok(profile)) => profile,
+            Some(Err(error)) => {
+                log::warn!("active_profile.setting.invalid error={error}");
+                None
+            }
+            None => None,
+        };
+        let favourites = match store.as_ref().map(Store::favourites) {
+            Some(Ok(names)) => names,
+            Some(Err(error)) => {
+                log::warn!("favourites.load.failed error={error}");
+                Vec::new()
+            }
+            None => Vec::new(),
         };
         let mut view = Self {
             focus,
@@ -1404,25 +1547,44 @@ impl Switcher {
             dialog_primary_focus,
             store,
             profiles: vec![],
+            active_profile,
             avatars: HashMap::new(),
+            friend_icons: HashMap::new(),
+            icon_images: HashMap::new(),
             levels: HashMap::new(),
             ranks: HashMap::new(),
             notes: HashMap::new(),
             particles: (particles::ENABLED && !cx.reduce_motion())
                 .then(|| cx.new(|_| particles::ParticleField::new())),
+            favourite_particles: (particles::ENABLED && !cx.reduce_motion()).then(|| {
+                cx.new(|_| {
+                    particles::ParticleField::new()
+                        .with_color_and_count(Theme::from_window(window).favourites_particles, 24)
+                })
+            }),
             input,
             input_error: None,
             add_step: AddAccountStep::Closed,
             resolved_name: None,
             note_edit: None,
+            favourites,
+            favourites_open: false,
+            chat: None,
+            chat_profile: None,
+            chat_offline: false,
+            chat_generation: 0,
+            friend_filter,
+            roster: chat::Roster::default(),
             queue_prompt: None,
             pending: None,
             update: None,
             busy: false,
+            close_warning: false,
             active_launch: None,
             launch_stop: None,
             next_launch: None,
             dark_mode: None,
+            appear_offline,
             status,
             error,
         };
@@ -1432,6 +1594,8 @@ impl Switcher {
             }
         })
         .detach();
+        cx.observe(&view.friend_filter, |_, _, cx| cx.notify())
+            .detach();
         view.run(None, cx);
         view.check_for_update(cx);
         let entity = cx.weak_entity();
@@ -1446,12 +1610,224 @@ impl Switcher {
     fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy {
             log::info!("ui.close.blocked reason=operation_in_progress");
+            self.close_warning = true;
             self.status = "Keep qSwitch open until the operation and session backup finish. Close the game first if it is running.".into();
             cx.notify();
             false
         } else {
             true
         }
+    }
+
+    /// Starts, restarts or drops the read-only chat session to match the active
+    /// profile, the offline switch and whether any Riot process is running.
+    fn stop_chat(&mut self) {
+        self.chat = None;
+        self.chat_profile = None;
+        self.chat_generation = self.chat_generation.wrapping_add(1);
+    }
+
+    fn sync_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            self.stop_chat();
+            self.roster = chat::Roster::default();
+            return;
+        };
+        let profile = self.active_profile.clone().filter(|_| !self.busy);
+        let allowed = profile.is_some() && !riot::any_riot_process_running();
+        if !allowed
+            || self.chat_profile != profile
+            || self.roster.status == Some(chat::Status::Failed)
+            || (self.chat.is_some() && self.chat_offline != self.appear_offline)
+        {
+            self.stop_chat();
+            self.roster = chat::Roster::default();
+        }
+        let Some(name) = profile.filter(|_| allowed) else {
+            return;
+        };
+        if self.chat.is_some() {
+            return;
+        }
+        let Ok(path) = store.profile(&name) else {
+            return;
+        };
+        log::info!(
+            "chat.session.start profile={name:?} offline={}",
+            self.appear_offline
+        );
+        self.chat = Some(chat::Session::start(&path, self.appear_offline));
+        self.chat_profile = Some(name);
+        self.chat_offline = self.appear_offline;
+        self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.schedule_roster_poll(cx);
+    }
+
+    fn schedule_roster_poll(&self, cx: &mut Context<Self>) {
+        let generation = self.chat_generation;
+        let task = cx
+            .background_executor()
+            .spawn(async { std::thread::sleep(Duration::from_millis(500)) });
+        cx.spawn(async move |entity, cx| {
+            task.await;
+            let _ = entity.update(cx, |view, cx| view.poll_roster(generation, cx));
+        })
+        .detach();
+    }
+
+    /// Copies the session's roster in and keeps polling while the session lives.
+    fn poll_roster(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if generation != self.chat_generation || self.chat.is_none() {
+            return;
+        }
+        let Some(session) = &self.chat else {
+            return;
+        };
+        let roster = session.roster();
+        let changed = roster.status != self.roster.status || roster.friends != self.roster.friends;
+        if changed {
+            self.roster = roster;
+            self.load_friend_icons(cx);
+            if self.favourites_open {
+                self.status = self.friend_status();
+            }
+            cx.notify();
+        }
+        if self.roster.status != Some(chat::Status::Failed) {
+            self.schedule_roster_poll(cx);
+        }
+    }
+
+    fn load_friend_icons(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.chat_profile.as_deref() else {
+            return;
+        };
+        let mut missing = Vec::new();
+        for friend in &self.roster.friends {
+            if !self.favourites.iter().any(|favourite| {
+                favourite.name.eq_ignore_ascii_case(&friend.name)
+                    && favourite
+                        .profile
+                        .as_deref()
+                        .is_none_or(|source| source.eq_ignore_ascii_case(profile))
+            }) {
+                continue;
+            }
+            if self
+                .roster
+                .friends
+                .iter()
+                .filter(|other| other.name.eq_ignore_ascii_case(&friend.name))
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let Some(id) = friend.icon_id else {
+                continue;
+            };
+            self.friend_icons
+                .insert((profile.to_lowercase(), friend.name.to_lowercase()), id);
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.icon_images.entry(id) {
+                entry.insert(None);
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        let task = cx.background_executor().spawn(async move {
+            missing
+                .into_iter()
+                .map(|id| {
+                    let bytes = store
+                        .as_ref()
+                        .and_then(|store| store.cached_icon(id).ok().flatten())
+                        .or_else(|| riot::download_icon(id).ok());
+                    let image = bytes
+                        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                        .map(|image| {
+                            let mut data = image.into_rgba8();
+                            for pixel in data.as_chunks_mut::<4>().0 {
+                                pixel.swap(0, 2);
+                            }
+                            Arc::new(RenderImage::new([image::Frame::new(data)]))
+                        });
+                    (id, image)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |entity, cx| {
+            let images = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                view.icon_images.extend(images);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn friend_status(&self) -> String {
+        if self.active_profile.is_none() {
+            return "Select a profile first; friends come from the active account.".into();
+        }
+        if self.chat.is_none() {
+            return "Friends are unavailable while a Riot game or client is running.".into();
+        }
+        match self.roster.status {
+            Some(chat::Status::Connecting) => "Connecting to Riot chat…".into(),
+            Some(chat::Status::Failed) => {
+                "Friends unavailable. The saved login may have expired; sign in through Riot Client again.".into()
+            }
+            _ => {
+                let online = self
+                    .roster
+                    .friends
+                    .iter()
+                    .filter(|friend| friend.online)
+                    .count();
+                format!(
+                    "{} friends · {online} online.",
+                    self.roster.friends.len()
+                )
+            }
+        }
+    }
+
+    /// Writes the favourite list and reports the result in the shared status line.
+    fn store_favourites(
+        &mut self,
+        favourites: Vec<Favourite>,
+        name: &str,
+        added: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        match store.save_favourites(&favourites) {
+            Ok(()) => {
+                self.favourites = favourites;
+                self.load_friend_icons(cx);
+                log::info!(
+                    "favourites.{} name={name:?}",
+                    if added { "add" } else { "remove" }
+                );
+                self.error = false;
+                self.status = if added {
+                    format!("{name} added to favourites.")
+                } else {
+                    format!("{name} removed from favourites.")
+                };
+            }
+            Err(error) => {
+                log::error!("favourites.save.failed error={error}");
+                self.error = true;
+                self.status = format!("Could not save favourites: {error}");
+            }
+        }
+        cx.notify();
     }
 
     fn check_for_update(&self, cx: &mut Context<Self>) {
@@ -1625,6 +2001,8 @@ impl Switcher {
             return;
         };
         self.busy = true;
+        self.stop_chat();
+        self.roster = chat::Roster::default();
         log::debug!(
             "ui.work.begin operation={} add_step={:?}",
             operation.is_some(),
@@ -1632,6 +2010,14 @@ impl Switcher {
         );
         self.error = false;
         self.status = match &operation {
+            Some(Operation::Launch {
+                name,
+                join: Some(target),
+                ..
+            }) => format!(
+                "Launching League as {name} to join {}'s lobby when the client is ready. Keep qSwitch open for backup.",
+                target.friend
+            ),
             Some(Operation::Launch {
                 name,
                 product,
@@ -1658,8 +2044,13 @@ impl Switcher {
                 product.label()
             ),
             Some(Operation::Resume { name, product }) => format!(
-                "Resuming tracking {} as {name} after an earlier close. Keep qSwitch open until the game exits, then the profile is backed up.",
-                product.label()
+                "Resuming tracking {} as {name} after an earlier close. Keep qSwitch open until the game exits, then the profile is backed up.{}",
+                product.label(),
+                if self.appear_offline {
+                    " Appear as offline is on, but this game was not started through qSwitch's proxy, so it cannot be hidden now."
+                } else {
+                    ""
+                }
             ),
             Some(_) => "Working… Closing Riot processes and updating local session data.".into(),
             None => "Loading profiles…".into(),
@@ -1676,17 +2067,64 @@ impl Switcher {
             self.launch_stop = None;
         }
         let detect_resume = operation.is_none();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel::<(String, bool)>();
+        let progress_stop = stop.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            loop {
+                executor.timer(Duration::from_millis(500)).await;
+                let mut disconnected = false;
+                let mut update = None;
+                loop {
+                    match progress_rx.try_recv() {
+                        Ok(message) => update = Some(message),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some((message, error)) = update
+                    && entity
+                        .update(cx, |view, cx| {
+                            if view
+                                .launch_stop
+                                .as_ref()
+                                .is_some_and(|stop| Arc::ptr_eq(stop, &progress_stop))
+                            {
+                                view.status = message;
+                                view.error = error;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+                if disconnected {
+                    break;
+                }
+            }
+        })
+        .detach();
         // All process polling and filesystem work stays on the background executor.
         let task = cx.background_executor().spawn(async move {
             let result = operation
-                .map(|op| riot::execute(&store, op, &stop))
+                .map(|op| {
+                    riot::execute(&store, op, &stop, |message, error| {
+                        let _ = progress_tx.send((message, error));
+                    })
+                })
                 .transpose();
+            drop(progress_tx);
             let resume = if detect_resume {
                 riot::detect_resume(&store)
             } else {
                 (None, None)
             };
             let list = store.list();
+            let active = store.active_profile().ok().flatten();
             let mut avatars = HashMap::new();
             let mut levels = HashMap::new();
             let mut ranks = HashMap::new();
@@ -1731,13 +2169,16 @@ impl Switcher {
                     }
                 }
             }
-            (result, list, avatars, levels, ranks, notes, resume)
+            (result, list, active, avatars, levels, ranks, notes, resume)
         });
         cx.spawn(async move |entity, cx| {
-            let (result, list, avatars, levels, ranks, notes, (resume, warning)) = task.await;
+            let (result, list, active, avatars, levels, ranks, notes, (resume, warning)) =
+                task.await;
             let _ = entity.update(cx, |view, cx| {
                 let succeeded = result.is_ok();
                 view.busy = false;
+                view.close_warning = false;
+                view.active_profile = active;
                 if matches!(
                     &completed_operation,
                     Some(Operation::Launch { .. } | Operation::Resume { .. })
@@ -1788,9 +2229,12 @@ impl Switcher {
                         view.run(Some(next), cx);
                     } else if let Some(operation) = resume {
                         view.run(Some(operation), cx);
+                    } else {
+                        view.sync_chat(cx);
                     }
                 } else {
                     view.next_launch = None;
+                    view.sync_chat(cx);
                 }
                 log::debug!(
                     "ui.work.end add_step={:?} profiles={} error={}",
@@ -1832,6 +2276,103 @@ impl Switcher {
             }
         }
         cx.notify();
+    }
+
+    fn select_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        match store.set_active_profile(name) {
+            Ok(()) => {
+                log::info!("active_profile.select name={name:?}");
+                self.active_profile = Some(
+                    store
+                        .existing(name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| name.to_owned()),
+                );
+                self.error = false;
+                self.status = format!("Active account is now {name}.");
+                self.sync_chat(cx);
+            }
+            Err(error) => {
+                log::error!("active_profile.save.failed error={error}");
+                self.error = true;
+                self.status = format!("Could not select {name}: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_appear_offline(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if self.appear_offline {
+            match store.set_appear_offline(false) {
+                Ok(()) => {
+                    self.appear_offline = false;
+                    log::info!("appear_offline.toggle enabled=false");
+                    self.error = false;
+                    self.status =
+                        "Appear as offline is off. Launches use your normal Riot status.".into();
+                    self.sync_chat(cx);
+                }
+                Err(error) => {
+                    log::error!("appear_offline.save.failed error={error}");
+                    self.error = true;
+                    self.status = format!("Could not save Appear as offline: {error}");
+                }
+            }
+            return;
+        }
+        if crate::deceive::localhost_resolution_ok() {
+            match store.set_appear_offline(true) {
+                Ok(()) => {
+                    self.appear_offline = true;
+                    log::info!("appear_offline.toggle enabled=true");
+                    self.error = false;
+                    self.status = "Appear as offline is on. Launches open Riot Client through qSwitch's local offline proxy.".into();
+                    self.sync_chat(cx);
+                }
+                Err(error) => {
+                    log::error!("appear_offline.save.failed error={error}");
+                    self.error = true;
+                    self.status = format!("Could not save Appear as offline: {error}");
+                }
+            }
+            return;
+        }
+        self.busy = true;
+        self.error = false;
+        self.status =
+            "Appear as offline needs a local hosts entry. Approve the Windows administrator prompt to add it.".into();
+        let task = cx
+            .background_executor()
+            .spawn(async { riot::ensure_localhost_resolution() });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                view.busy = false;
+                match result.and_then(|()| store.set_appear_offline(true)) {
+                    Ok(()) => {
+                        view.appear_offline = true;
+                        log::info!("appear_offline.toggle enabled=true hosts_added=true");
+                        view.error = false;
+                        view.status = "Added the local hosts entry. Appear as offline is on. Launches open Riot Client through qSwitch's local offline proxy.".into();
+                        view.sync_chat(cx);
+                    }
+                    Err(error) => {
+                        log::error!("appear_offline.enable.failed error={error}");
+                        view.error = true;
+                        view.status = format!("Could not enable Appear as offline: {error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn resolve_account_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1890,7 +2431,12 @@ impl Switcher {
                 UiAction::ToggleStartQueue => "toggle_start_queue",
                 UiAction::EditNote(_) => "edit_note",
                 UiAction::SaveNote => "save_note",
+                UiAction::OpenFavourites => "open_favourites",
+                UiAction::AddFavourite(_) => "add_favourite",
+                UiAction::RemoveFavourite(_) => "remove_favourite",
+                UiAction::JoinFavourite(_) => "join_favourite",
                 UiAction::ToggleTheme => "toggle_theme",
+                UiAction::ToggleAppearOffline => "toggle_appear_offline",
                 UiAction::Confirm => "confirm",
                 UiAction::Cancel => "cancel",
                 UiAction::OpenRelease => "open_release",
@@ -1909,6 +2455,8 @@ impl Switcher {
                     | UiAction::PickRole(_, _)
                     | UiAction::ToggleStartQueue
                     | UiAction::ToggleTheme
+                    | UiAction::OpenFavourites
+                    | UiAction::RemoveFavourite(_)
             )
             && !(matches!(action, UiAction::Cancel) && self.queue_prompt.is_some()))
             || (self.pending.is_some()
@@ -1925,6 +2473,8 @@ impl Switcher {
                         | UiAction::ToggleStartQueue
                         | UiAction::Cancel
                         | UiAction::ToggleTheme
+                        | UiAction::OpenFavourites
+                        | UiAction::RemoveFavourite(_)
                 ))
         {
             log::debug!("ui.action.ignored reason=busy_or_confirmation");
@@ -1952,6 +2502,12 @@ impl Switcher {
                 self.resolve_account_name(window, cx);
             }
             UiAction::Cancel => {
+                if self.favourites_open {
+                    self.favourites_open = false;
+                    window.focus(&self.focus, cx);
+                    cx.notify();
+                    return;
+                }
                 if self.queue_prompt.take().is_none() && self.pending.take().is_none() {
                     if self.note_edit.take().is_some() {
                         self.input_error = None;
@@ -2005,6 +2561,86 @@ impl Switcher {
                 self.input_error = None;
                 window.focus(&self.focus, cx);
                 self.run(Some(Operation::SetNote { name, note }), cx);
+            }
+            UiAction::OpenFavourites => {
+                self.favourites_open = true;
+                self.friend_filter.update(cx, |input, cx| {
+                    let length = input.content.encode_utf16().count();
+                    input.replace_text_in_range(Some(0..length), "", window, cx);
+                });
+                self.error = false;
+                self.sync_chat(cx);
+                self.status = self.friend_status();
+                window.focus(&self.friend_filter.focus_handle(cx), cx);
+            }
+            UiAction::RemoveFavourite(name) => {
+                let favourites: Vec<Favourite> = self
+                    .favourites
+                    .iter()
+                    .filter(|known| !known.name.eq_ignore_ascii_case(&name))
+                    .cloned()
+                    .collect();
+                self.store_favourites(favourites, &name, false, cx);
+            }
+            UiAction::JoinFavourite(name)
+                if self.add_step == AddAccountStep::Closed
+                    && self.note_edit.is_none()
+                    && self.queue_prompt.is_none()
+                    && !self.favourites_open =>
+            {
+                let target = self
+                    .favourites
+                    .iter()
+                    .find(|favourite| favourite.name.eq_ignore_ascii_case(&name))
+                    .and_then(|favourite| {
+                        favourite_join(
+                            favourite,
+                            &self.roster,
+                            self.chat_profile.as_deref(),
+                            &self.profiles,
+                        )
+                    });
+                if let Some((name, join, _)) = target {
+                    self.run(
+                        Some(Operation::Launch {
+                            name,
+                            product: Product::League,
+                            queue: None,
+                            roles: LeagueRoles::default(),
+                            start_queue: false,
+                            join: Some(join),
+                        }),
+                        cx,
+                    );
+                } else {
+                    self.error = true;
+                    self.status = "That friend's open League lobby is no longer available, or its saved account is missing.".into();
+                }
+            }
+            UiAction::AddFavourite(name) => {
+                let Some(profile) = self
+                    .chat_profile
+                    .clone()
+                    .or_else(|| self.active_profile.clone())
+                else {
+                    self.error = true;
+                    self.status =
+                        "Select a profile first; friends come from the active account.".into();
+                    cx.notify();
+                    return;
+                };
+                let mut favourites = self.favourites.clone();
+                if !favourites
+                    .iter()
+                    .any(|known| known.name.eq_ignore_ascii_case(&name))
+                {
+                    favourites.push(Favourite {
+                        name: name.clone(),
+                        profile: Some(profile),
+                    });
+                }
+                self.store_favourites(favourites, &name, true, cx);
+                self.status = self.friend_status();
             }
             UiAction::Save if self.add_step == AddAccountStep::Name => {
                 let Some(name) = self.resolved_name.clone() else {
@@ -2074,13 +2710,14 @@ impl Switcher {
             {
                 if product == Product::League {
                     self.queue_prompt = Some(QueuePrompt {
-                        name,
+                        name: name.clone(),
                         change: false,
+                        level: self.levels.get(&name).copied(),
                         start_queue: false,
                         roles: LeagueRoles::default(),
                         role_picker: None,
                     });
-                    window.focus(&self.dialog_primary_focus, cx);
+                    window.focus(&self.focus, cx);
                 } else {
                     self.run(
                         Some(Operation::Launch {
@@ -2089,6 +2726,7 @@ impl Switcher {
                             queue: None,
                             roles: LeagueRoles::default(),
                             start_queue: false,
+                            join: None,
                         }),
                         cx,
                     )
@@ -2102,13 +2740,14 @@ impl Switcher {
             {
                 if product == Product::League {
                     self.queue_prompt = Some(QueuePrompt {
-                        name,
+                        name: name.clone(),
                         change: true,
+                        level: self.levels.get(&name).copied(),
                         start_queue: false,
                         roles: LeagueRoles::default(),
                         role_picker: None,
                     });
-                    window.focus(&self.dialog_primary_focus, cx);
+                    window.focus(&self.focus, cx);
                 } else if let Some(stop) = &self.launch_stop {
                     log::info!(
                         "game.switch.request profile={name:?} product={}",
@@ -2121,6 +2760,7 @@ impl Switcher {
                         queue: None,
                         roles: LeagueRoles::default(),
                         start_queue: false,
+                        join: None,
                     });
                     self.error = false;
                     self.status = format!(
@@ -2156,21 +2796,15 @@ impl Switcher {
                 let Some(prompt) = self.queue_prompt.take() else {
                     return;
                 };
-                let operation = Operation::Launch {
-                    name: prompt.name.clone(),
-                    product: Product::League,
-                    queue: Some(queue),
-                    roles: prompt.roles,
-                    start_queue: prompt.start_queue,
-                };
+                let operation = prompt.launch(queue);
                 if prompt.change {
                     if let Some(stop) = &self.launch_stop {
                         log::info!(
-                            "game.switch.request profile={:?} product={} queue={} start_queue={}",
+                            "game.switch.request profile={:?} product={} queue={:?} start_queue={}",
                             prompt.name,
                             Product::League.label(),
-                            queue.id(),
-                            prompt.start_queue
+                            queue.map(LeagueQueue::id),
+                            queue.is_some() && prompt.start_queue
                         );
                         stop.store(true, Ordering::Relaxed);
                         self.next_launch = Some(operation);
@@ -2191,6 +2825,11 @@ impl Switcher {
                 self.input.update(cx, |input, _| {
                     input.theme = Some(Theme::from_appearance(dark))
                 });
+            }
+            UiAction::ToggleAppearOffline
+                if self.add_step == AddAccountStep::Closed && self.note_edit.is_none() =>
+            {
+                self.toggle_appear_offline(cx);
             }
             UiAction::OpenRelease => {
                 if let Some(update) = self.update.clone() {
@@ -2280,6 +2919,14 @@ impl Switcher {
                 rgb(BRAND_INK),
                 rgb(LEAGUE_BLUE),
             ),
+            ButtonKind::Tft => (
+                rgb(TFT_YELLOW),
+                rgb(BRAND_INK),
+                rgb(TFT_YELLOW),
+                rgb(TFT_YELLOW),
+                rgb(BRAND_INK),
+                rgb(TFT_YELLOW),
+            ),
             ButtonKind::Valorant => (
                 rgb(VALORANT_RED),
                 rgb(BRAND_INK),
@@ -2291,7 +2938,11 @@ impl Switcher {
         };
         let opacity_hover = matches!(
             kind,
-            ButtonKind::Primary | ButtonKind::Danger | ButtonKind::League | ButtonKind::Valorant
+            ButtonKind::Primary
+                | ButtonKind::Danger
+                | ButtonKind::League
+                | ButtonKind::Tft
+                | ButtonKind::Valorant
         );
         let key_action = action.clone();
         let icon_only = label.is_empty();
@@ -2302,8 +2953,10 @@ impl Switcher {
             }
             UiAction::Delete(name) => format!("Delete profile {name}"),
             UiAction::EditNote(name) => format!("Edit note for {name}"),
+            UiAction::JoinFavourite(name) => format!("Launch League and join {name}'s lobby"),
             _ => label.to_owned(),
         };
+        let keyboard_enabled = !matches!(action, UiAction::ChooseQueue(_));
         let button = div()
             .id(id)
             .role(gpui::Role::Button)
@@ -2311,7 +2964,7 @@ impl Switcher {
             .when(!enabled, |b| {
                 b.aria_description("Unavailable while another action is active.")
             })
-            .tab_stop(enabled)
+            .tab_stop(enabled && keyboard_enabled)
             .flex()
             .items_center()
             .justify_center()
@@ -2338,7 +2991,9 @@ impl Switcher {
             button.child(label)
         };
         button.when(enabled, |button| {
-            let button = if let Some(handle) = focus_handle {
+            let button = if !keyboard_enabled {
+                button
+            } else if let Some(handle) = focus_handle {
                 button.track_focus(handle)
             } else {
                 button.focusable()
@@ -2352,16 +3007,21 @@ impl Switcher {
                         .border_color(hover_border);
                     if opacity_hover { s.opacity(0.85) } else { s }
                 })
-                .focus(move |s| {
-                    s.border_color(rgb(t.accent_ink))
-                        .shadow(focus_ring(t.accent_ink))
+                .when(keyboard_enabled, |button| {
+                    button.focus(move |s| {
+                        s.border_color(rgb(t.accent_ink))
+                            .shadow(focus_ring(t.accent_ink))
+                    })
                 })
-                .on_click(
-                    cx.listener(move |view, _, window, cx| view.act(action.clone(), window, cx)),
-                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.act(action.clone(), window, cx);
+                }))
                 .on_key_down(
                     cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        if keyboard_enabled
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
                             view.act(key_action.clone(), window, cx);
                             cx.stop_propagation();
                         }
@@ -2373,9 +3033,9 @@ impl Switcher {
     fn titlebar(&self, window: &Window, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
         let count = self.profiles.len();
         let count_label = if count == 0 {
-            "NO ACCOUNTS SAVED".to_string()
+            "NO ALTER EGOS".to_string()
         } else {
-            format!("{count:02} SAVED")
+            format!("{count:02} ALTER EGOS")
         };
         div()
             .id("titlebar")
@@ -2399,20 +3059,18 @@ impl Switcher {
                     .gap_3()
                     .px_4()
                     .child(
-                        div()
-                            .relative()
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .border_1()
-                            .border_color(t.line_strong())
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(2.))
-                                    .bottom(px(2.))
-                                    .size(px(8.))
-                                    .bg(rgb(LOGO_MARK)),
-                            ),
+                        gpui::img({
+                            static LOGO: OnceLock<Arc<gpui::Image>> = OnceLock::new();
+                            LOGO.get_or_init(|| {
+                                Arc::new(gpui::Image::from_bytes(
+                                    gpui::ImageFormat::Png,
+                                    include_bytes!("../assets/icon.png").to_vec(),
+                                ))
+                            })
+                            .clone()
+                        })
+                        .size(px(24.))
+                        .flex_shrink_0(),
                     )
                     .child(
                         div()
@@ -2443,6 +3101,10 @@ impl Switcher {
     ) -> gpui::AnyElement {
         let hue = APP_HUES[index % APP_HUES.len()];
         let hue_ink = hue.ink(t.dark);
+        let selected = self
+            .active_profile
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(name));
         let group: SharedString = format!("profile-{index}").into();
         let placeholder = move || {
             div()
@@ -2472,38 +3134,49 @@ impl Switcher {
             None => name.to_owned(),
         };
         let (game_name, tag) = riot_id_parts(name);
-        let mut name_line = div().flex().items_baseline().gap_1().min_w(px(0.)).child(
-            div()
-                .font_family(font_display())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_size(px(26.))
-                .line_height(px(30.))
-                .text_color(rgb(t.ink))
-                .truncate()
-                .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
-                .child(game_name.to_owned()),
-        );
+        let mut name_line = div()
+            .w_full()
+            .flex()
+            .items_baseline()
+            .gap_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(font_display())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(26.))
+                    .line_height(px(30.))
+                    .text_color(rgb(t.ink))
+                    .whitespace_nowrap()
+                    .group_hover(group.clone(), move |s| s.text_color(rgb(hue_ink)))
+                    .child(game_name.to_owned()),
+            );
         if let Some(tag) = tag {
             name_line = name_line.child(
                 div()
+                    .flex_shrink_0()
                     .font_family(font_display())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(26.))
                     .line_height(px(30.))
                     .text_color(t.muted())
-                    .truncate()
+                    .whitespace_nowrap()
                     .child(format!("#{tag}")),
             );
         }
         if let Some(note) = self.notes.get(name) {
             name_line = name_line.child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .ml(px(6.))
                     .font_family(font_body())
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(t.muted())
-                    .truncate()
+                    .whitespace_nowrap()
                     .child(note.clone()),
             );
         }
@@ -2559,7 +3232,17 @@ impl Switcher {
             .py(px(18.))
             .border_b_1()
             .border_color(t.line())
+            .when(selected, |row| {
+                row.bg(rgb(hue.fill).opacity(if t.dark { 0.16 } else { 0.10 }))
+            })
             .hover(move |s| s.bg(rgb(t.bg_sunken)))
+            .when(available, |row| {
+                let target = name.to_owned();
+                row.cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.select_profile(&target, cx);
+                    }))
+            })
             .child(
                 div()
                     .absolute()
@@ -2568,7 +3251,7 @@ impl Switcher {
                     .right_0()
                     .h(px(2.))
                     .bg(rgb(hue.fill))
-                    .opacity(0.)
+                    .opacity(if selected { 1. } else { 0. })
                     .group_hover(group.clone(), |s| s.opacity(1.)),
             )
             .child(
@@ -2620,6 +3303,8 @@ impl Switcher {
                     && self.store.is_some();
                 let (league_action, league_label, league_icon, league_change) =
                     launch_button(active, name, Product::League);
+                let (tft_action, tft_label, tft_icon, tft_change) =
+                    launch_button(active, name, Product::Tft);
                 let (val_action, val_label, val_icon, val_change) =
                     launch_button(active, name, Product::Valorant);
                 div()
@@ -2661,6 +3346,17 @@ impl Switcher {
                         ButtonKind::Valorant,
                         val_action,
                         if val_change { switch_ready } else { available },
+                        None,
+                        t,
+                        cx,
+                    ))
+                    .child(self.button(
+                        ("tft", index),
+                        tft_label,
+                        Some(tft_icon),
+                        ButtonKind::Tft,
+                        tft_action,
+                        if tft_change { switch_ready } else { available },
                         None,
                         t,
                         cx,
@@ -2747,6 +3443,211 @@ impl Switcher {
         list.into_any_element()
     }
 
+    fn favourites_panel(&self, available: bool, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
+        let mut body = div()
+            .id("favourites")
+            .role(gpui::Role::List)
+            .aria_label("Favourite friends")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll();
+        if self.favourites.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(20.))
+                    .font_family(font_body())
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(t.muted())
+                    .child("No favourites yet. Add the friends you look for most."),
+            );
+        }
+        for (index, favourite) in self.favourites.iter().enumerate() {
+            let name = &favourite.name;
+            let presence = favourite_presence(
+                favourite,
+                self.active_profile.as_deref(),
+                self.chat_profile.as_deref(),
+                &self.roster,
+            );
+            let presence_label = match presence {
+                Some(true) => "Online",
+                Some(false) => "Offline",
+                None => "Status unavailable",
+            };
+            let source = favourite
+                .profile
+                .as_deref()
+                .or(self.active_profile.as_deref());
+            let image = source
+                .and_then(|source| {
+                    self.friend_icons
+                        .get(&(source.to_lowercase(), name.to_lowercase()))
+                })
+                .and_then(|id| self.icon_images.get(id))
+                .and_then(|image| image.clone());
+            let avatar = div()
+                .size(px(32.))
+                .flex_shrink_0()
+                .border_1()
+                .border_color(t.line())
+                .bg(rgb(t.bg_sunken))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match image {
+                    Some(image) => gpui::img(image)
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element(),
+                    None => div()
+                        .text_size(px(14.))
+                        .text_color(t.muted())
+                        .child(
+                            name.chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string(),
+                        )
+                        .into_any_element(),
+                });
+            let join = favourite_join(
+                favourite,
+                &self.roster,
+                self.chat_profile.as_deref(),
+                &self.profiles,
+            );
+            let mut label = div().flex_1().min_w(px(0.)).flex().flex_col().child(
+                div()
+                    .truncate()
+                    .font_family(font_body())
+                    .text_size(px(14.))
+                    .text_color(rgb(t.ink))
+                    .child(name.clone()),
+            );
+            if let Some(profile) = &favourite.profile {
+                label = label.child(
+                    div()
+                        .truncate()
+                        .font_family(font_body())
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.muted())
+                        .child(profile.clone()),
+                );
+            }
+            body = body.child(
+                div()
+                    .id(("favourite", index))
+                    .aria_label(format!("{name}: {presence_label}"))
+                    .when_some(presence, |row, online| {
+                        row.bg(rgb(if online { PRESENCE_ONLINE } else { t.danger })
+                            .opacity(if t.dark { 0.12 } else { 0.08 }))
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px(px(20.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(t.line())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(avatar)
+                            .child(label)
+                            .when_some(join, |row, (profile, _, lobby)| {
+                                row.child(
+                                    self.button(
+                                        ("favourite-join", index),
+                                        lobby,
+                                        Some(Icon::Play),
+                                        ButtonKind::League,
+                                        UiAction::JoinFavourite(name.clone()),
+                                        available,
+                                        None,
+                                        t,
+                                        cx,
+                                    )
+                                    .px(px(8.))
+                                    .flex_shrink_0()
+                                    .aria_description(format!(
+                                        "Launch League as {profile} and join {name}'s open {lobby} lobby"
+                                    )),
+                                )
+                            })
+                            .child(self.button(
+                                ("favourite-remove", index),
+                                "",
+                                Some(Icon::Close),
+                                ButtonKind::Outline,
+                                UiAction::RemoveFavourite(name.clone()),
+                                available,
+                                None,
+                                t,
+                                cx,
+                            )
+                            .flex_shrink_0()),
+                    ),
+            );
+        }
+        div()
+            .relative()
+            .overflow_hidden()
+            .w(px(260.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(t.line())
+            .when_some(self.favourite_particles.clone(), |panel, particles| {
+                panel.child(particles)
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(20.))
+                    .border_b_1()
+                    .border_color(t.line())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(hud_label("02", t.faint()))
+                            .child(hud_label("/", t.faint()))
+                            .child(hud_label("FAVOURITES", t.muted())),
+                    )
+                    .child(hud_label(
+                        format!("{:02}", self.favourites.len()),
+                        t.faint(),
+                    )),
+            )
+            .child(div().flex_shrink_0().p(px(20.)).child(self.button(
+                "add-favourite",
+                "ADD TO FAVOURITES",
+                Some(Icon::Plus),
+                ButtonKind::Outline,
+                UiAction::OpenFavourites,
+                available,
+                None,
+                t,
+                cx,
+            )))
+            .child(body)
+            .into_any_element()
+    }
+
     fn update_banner(
         &self,
         update: &AvailableUpdate,
@@ -2824,7 +3725,77 @@ impl Switcher {
             .into_any_element()
     }
 
-    fn status_bar(&self, t: Theme) -> gpui::AnyElement {
+    fn appear_offline_toggle(
+        &self,
+        enabled: bool,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let checked = self.appear_offline;
+        let toggle = div()
+            .id("appear-offline-toggle")
+            .role(gpui::Role::Switch)
+            .aria_label("Appear as offline")
+            .aria_toggled(gpui::accesskit::Toggled::from(checked))
+            .when(!enabled, |s| {
+                s.aria_description("Unavailable while another action is active.")
+            })
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(48.))
+            .px(px(12.))
+            .border_1()
+            .border_color(t.line())
+            .bg(rgb(t.bg_sunken))
+            .text_color(rgb(t.ink))
+            .font_family(font_mono())
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_size(px(11.))
+            .whitespace_nowrap()
+            .opacity(if enabled { 1. } else { 0.42 })
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .when(checked, |s| {
+                        s.border_color(rgb(t.invert_bg))
+                            .bg(rgb(t.invert_bg))
+                            .text_color(rgb(t.invert_fg))
+                            .child(icon(Icon::Check, 14.))
+                    })
+                    .when(!checked, |s| s.border_color(t.line_strong()).bg(rgb(t.bg))),
+            )
+            .child("APPEAR AS OFFLINE");
+        let toggle = if enabled {
+            toggle
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .hover(move |s| s.border_color(t.line_strong()))
+                .focus(move |s| {
+                    s.border_color(rgb(t.accent_ink))
+                        .shadow(focus_ring(t.accent_ink))
+                })
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.act(UiAction::ToggleAppearOffline, window, cx);
+                }))
+                .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        view.act(UiAction::ToggleAppearOffline, window, cx);
+                    }
+                }))
+        } else {
+            toggle
+        };
+        toggle.into_any_element()
+    }
+
+    fn status_bar(&self, enabled: bool, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
         let (label, color, message_color) = if self.error {
             ("ERROR", rgb(t.danger), rgb(t.danger))
         } else if self.busy {
@@ -2833,38 +3804,48 @@ impl Switcher {
             ("READY", t.muted(), t.muted())
         };
         div()
-            .id("status")
-            .role(gpui::Role::Status)
-            .aria_label(self.status.clone())
+            .id("status-bar")
             .flex_shrink_0()
             .flex()
-            .items_start()
+            .items_center()
             .gap_3()
             .px(px(40.))
-            .py(px(12.))
+            .py(px(8.))
             .border_t_1()
             .border_color(t.line())
             .bg(rgb(t.bg))
-            .child(div().mt(px(5.)).size(px(8.)).flex_shrink_0().bg(color))
             .child(
                 div()
-                    .font_family(font_mono())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_size(px(11.))
-                    .line_height(px(18.))
-                    .text_color(color)
-                    .child(label),
-            )
-            .child(
-                div()
+                    .id("status")
+                    .role(gpui::Role::Status)
+                    .aria_label(self.status.clone())
                     .flex_1()
                     .min_w(px(0.))
-                    .font_family(font_body())
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .text_color(message_color)
-                    .child(self.status.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().size(px(8.)).flex_shrink_0().bg(color))
+                    .child(
+                        div()
+                            .font_family(font_mono())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(color)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .font_family(font_body())
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(message_color)
+                            .child(self.status.clone()),
+                    ),
             )
+            .child(self.appear_offline_toggle(enabled, t, cx))
             .into_any_element()
     }
 
@@ -2903,8 +3884,23 @@ impl Switcher {
                     .px_6()
                     .border_b_1()
                     .border_color(t.line())
-                    .child(hud_label(eyebrow, t.muted()))
-                    .child(hud_label("qSWITCH · LOCAL", t.faint())),
+                    .child(hud_label(eyebrow, t.muted()).flex_shrink_0().mr_3())
+                    .child(
+                        hud_label(
+                            if key == "dialog-favourites" {
+                                format!(
+                                    "ACTIVE: {}",
+                                    self.active_profile.as_deref().unwrap_or("None")
+                                )
+                            } else {
+                                "qSWITCH · LOCAL".to_owned()
+                            },
+                            t.faint(),
+                        )
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap(),
+                    ),
             )
             .child(
                 div()
@@ -2952,7 +3948,7 @@ impl Switcher {
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .flex_wrap()
+                                    .flex_nowrap()
                                     .gap_3()
                                     .children(buttons),
                             )
@@ -2984,20 +3980,16 @@ impl Switcher {
         id: impl Into<ElementId>,
         role: LeagueRole,
         selected: bool,
-        blue_icon: bool,
         accessible_label: String,
         action: UiAction,
         t: Theme,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let click_action = action.clone();
-        let key_action = action;
         div()
             .id(id)
             .role(gpui::Role::Button)
             .aria_label(accessible_label)
-            .focusable()
-            .tab_stop(true)
             .flex()
             .items_center()
             .justify_center()
@@ -3011,20 +4003,11 @@ impl Switcher {
             .bg(rgb(t.bg_sunken))
             .cursor_pointer()
             .hover(move |s| s.border_color(rgb(t.accent_ink)))
-            .focus(move |s| s.shadow(focus_ring(t.accent_ink)))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.act(click_action.clone(), window, cx);
             }))
-            .on_key_down(
-                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        view.act(key_action.clone(), window, cx);
-                    }
-                }),
-            )
             .child(
-                gpui::img(role_icon(role, blue_icon))
+                gpui::img(role_icon(role))
                     .size(px(26.))
                     .object_fit(gpui::ObjectFit::Contain),
             )
@@ -3046,7 +4029,6 @@ impl Switcher {
                 id,
                 role,
                 prompt.role_picker == Some(slot),
-                false,
                 format!("{caption}: {}", role.label()),
                 UiAction::ToggleRolePicker(slot),
                 t,
@@ -3084,7 +4066,6 @@ impl Switcher {
                 ("role-option", index),
                 role,
                 selected,
-                selected,
                 format!("{caption}: {}", role.label()),
                 UiAction::PickRole(slot, role),
                 t,
@@ -3100,27 +4081,18 @@ impl Switcher {
             .role(gpui::Role::CheckBox)
             .aria_label("Start the queue")
             .aria_toggled(gpui::accesskit::Toggled::from(checked))
-            .focusable()
-            .tab_stop(true)
             .flex()
             .items_center()
             .gap_2()
             .px(px(12.))
-            .py(px(10.))
+            .h(px(48.))
             .border_1()
             .border_color(t.line())
             .bg(rgb(t.bg_sunken))
             .cursor_pointer()
             .hover(move |s| s.border_color(t.line_strong()))
-            .focus(move |s| s.shadow(focus_ring(t.accent_ink)))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.act(UiAction::ToggleStartQueue, window, cx);
-            }))
-            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    view.act(UiAction::ToggleStartQueue, window, cx);
-                }
             }))
             .child(
                 div()
@@ -3201,49 +4173,196 @@ impl Switcher {
         if let Some(prompt) = &self.queue_prompt {
             let body = if prompt.change {
                 format!(
-                    "Close League and Riot Client and switch to {}? Pick a queue to create its lobby. Check Start the queue to begin matchmaking automatically; accept the ready check yourself.",
+                    "Close League and Riot Client and switch to {}? Choose Client only to open League without a lobby, or pick a queue. Start the queue also begins matchmaking; accept ready checks yourself.",
                     prompt.name
                 )
             } else {
                 format!(
-                    "Launch League as {} and enter a lobby? Pick a queue to create its lobby. Check Start the queue to begin matchmaking automatically; accept the ready check yourself.",
+                    "Launch League as {}? Choose Client only to open League without a lobby, or pick a queue. Start the queue also begins matchmaking; accept ready checks yourself.",
                     prompt.name
                 )
             };
             let mut buttons = Vec::new();
-            for (index, queue) in LeagueQueue::ALL.into_iter().enumerate() {
+            for (index, queue) in LeagueQueue::options(prompt.level)
+                .iter()
+                .copied()
+                .enumerate()
+            {
                 buttons.push(
                     self.button(
                         ("queue", index),
                         queue.label(),
                         Some(Icon::Play),
                         ButtonKind::League,
-                        UiAction::ChooseQueue(queue),
+                        UiAction::ChooseQueue(Some(queue)),
                         true,
-                        (index == 0).then_some(&self.dialog_primary_focus),
+                        None,
                         t,
                         cx,
                     )
                     .into_any_element(),
                 );
             }
-            let mut bottom = div().flex().flex_col().gap_3();
+            let client_only = self.button(
+                "league-client-only",
+                "CLIENT ONLY",
+                Some(Icon::Play),
+                ButtonKind::Outline,
+                UiAction::ChooseQueue(None),
+                true,
+                None,
+                t,
+                cx,
+            );
+            let mut bottom = div().w_full().flex().flex_col().gap_3();
             if let Some(options) = self.queue_role_options(prompt, t, cx) {
                 bottom = bottom.child(options);
             }
             let bottom = bottom
-                .child(self.queue_start_toggle(prompt.start_queue, t, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(self.queue_start_toggle(prompt.start_queue, t, cx))
+                        .child(client_only),
+                )
                 .into_any_element();
             return Some(self.dialog_shell(
                 "dialog-queue",
-                "02 / LEAGUE QUEUE",
-                "Choose a queue",
+                "02 / LEAGUE",
+                "League start options",
                 body,
                 None,
                 Some(self.queue_role_boxes(prompt, t, cx)),
                 Some(bottom),
                 buttons,
                 760.,
+                t,
+            ));
+        }
+        if self.favourites_open {
+            let filter = self.friend_filter.read(cx).content.to_lowercase();
+            let mut online = Vec::new();
+            let mut offline = Vec::new();
+            for friend in &self.roster.friends {
+                if !filter.is_empty() && !friend.name.to_lowercase().contains(&filter) {
+                    continue;
+                }
+                if self
+                    .favourites
+                    .iter()
+                    .any(|known| known.name.eq_ignore_ascii_case(&friend.name))
+                {
+                    continue;
+                }
+                if friend.online {
+                    online.push(friend);
+                } else {
+                    offline.push(friend);
+                }
+            }
+            let mut list = div()
+                .id("friend-picker")
+                .role(gpui::Role::List)
+                .aria_label("Friends")
+                .flex()
+                .flex_col()
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .border_1()
+                .border_color(t.line());
+            if online.is_empty() && offline.is_empty() {
+                list = list.child(
+                    div()
+                        .p(px(16.))
+                        .font_family(font_body())
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(t.muted())
+                        .child(if self.roster.friends.is_empty() {
+                            self.friend_status()
+                        } else {
+                            "No friends left to add.".to_owned()
+                        }),
+                );
+            }
+            for (index, friend) in online.into_iter().chain(offline).enumerate() {
+                let name = friend.name.clone();
+                let label = if friend.tagline.is_empty() {
+                    friend.name.clone()
+                } else {
+                    format!("{}#{}", friend.name, friend.tagline)
+                };
+                list = list.child(
+                    div()
+                        .id(("friend", index))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(t.line())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_sunken)))
+                        .child(presence_dot(Some(friend.online), t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_family(font_body())
+                                .text_size(px(14.))
+                                .text_color(rgb(t.ink))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(font_mono())
+                                .text_size(px(10.))
+                                .text_color(t.faint())
+                                .child("ADD"),
+                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.act(UiAction::AddFavourite(name.clone()), window, cx);
+                        })),
+                );
+            }
+            let buttons = vec![
+                self.button(
+                    "cancel-favourites",
+                    "CLOSE",
+                    None,
+                    ButtonKind::Outline,
+                    UiAction::Cancel,
+                    true,
+                    Some(&self.dialog_cancel_focus),
+                    t,
+                    cx,
+                )
+                .into_any_element(),
+            ];
+            let field = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(hud_label("SEARCH", t.faint()))
+                .child(self.friend_filter.clone())
+                .child(list)
+                .into_any_element();
+            return Some(self.dialog_shell(
+                "dialog-favourites",
+                "03 / FAVOURITES",
+                "Add to favourites",
+                self.friend_status(),
+                Some(field),
+                None,
+                None,
+                buttons,
+                520.,
                 t,
             ));
         }
@@ -3541,8 +4660,7 @@ impl Render for Switcher {
                     )
                     .child(hud_label(
                         format!(
-                            "{:02} SAVED · v{}",
-                            self.profiles.len(),
+                            "SAME PLAYER · v{}",
                             env!("CARGO_PKG_VERSION")
                         ),
                         t.faint(),
@@ -3595,7 +4713,7 @@ impl Render for Switcher {
                             .text_size(px(16.))
                             .line_height(px(25.))
                             .text_color(t.muted())
-                            .child("Launch League or Valorant under a saved Riot account. Sessions stay on this PC."),
+                            .child("Launch League, TFT, or Valorant under a saved Riot account. Sessions stay on this PC."),
                     )
                     .child(
                         div()
@@ -3625,11 +4743,19 @@ impl Render for Switcher {
             .flex_1()
             .min_h_0()
             .flex()
-            .justify_center()
-            .when_some(self.particles.clone(), |main, particles| {
-                main.child(particles)
-            })
-            .child(frame);
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .when_some(self.particles.clone(), |area, particles| {
+                        area.child(particles)
+                    })
+                    .child(frame),
+            )
+            .child(self.favourites_panel(available, t, cx));
         if let Some(dialog) = self.dialog_panel(t, cx) {
             main = main.child(
                 div()
@@ -3672,6 +4798,7 @@ impl Render for Switcher {
                 if view.pending.is_some()
                     || view.note_edit.is_some()
                     || view.queue_prompt.is_some()
+                    || view.favourites_open
                     || view.add_step != AddAccountStep::Closed
                 {
                     view.act(UiAction::Cancel, window, cx);
@@ -3682,10 +4809,16 @@ impl Render for Switcher {
                     if let Some(particles) = &view.particles {
                         particles.update(cx, |field, _| field.set_mouse(Some(event.position)));
                     }
+                    if let Some(particles) = &view.favourite_particles {
+                        particles.update(cx, |field, _| field.set_mouse(Some(event.position)));
+                    }
                 }),
             )
             .on_mouse_exit(cx.listener(|view, _: &gpui::MouseExitEvent, _window, cx| {
                 if let Some(particles) = &view.particles {
+                    particles.update(cx, |field, _| field.set_mouse(None));
+                }
+                if let Some(particles) = &view.favourite_particles {
                     particles.update(cx, |field, _| field.set_mouse(None));
                 }
             }))
@@ -3697,8 +4830,26 @@ impl Render for Switcher {
             .font_family(font_body())
             .text_size(px(15.))
             .child(self.titlebar(window, t, cx))
+            .when(self.close_warning, |root| {
+                root.child(
+                    div()
+                        .id("close-warning")
+                        .role(gpui::Role::Alert)
+                        .flex_shrink_0()
+                        .px(px(20.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(t.line_strong())
+                        .bg(rgb(t.bg_sunken))
+                        .text_color(rgb(t.ink))
+                        .text_size(px(13.))
+                        .child(close_warning_text(
+                            self.active_launch.as_ref().map(|(_, product)| *product),
+                        )),
+                )
+            })
             .child(main)
-            .child(self.status_bar(t))
+            .child(self.status_bar(available, t, cx))
             .when(cfg!(debug_assertions), |root| {
                 let location = crate::devlog::path()
                     .map(|path| format!("DEV LOG / {}", path.display()))
@@ -3750,7 +4901,7 @@ pub fn open(cx: &mut App) {
         }
     })
     .detach();
-    let bounds = Bounds::centered(None, size(px(1040.), px(760.)), cx);
+    let bounds = Bounds::centered(None, size(px(1280.), px(760.)), cx);
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3777,6 +4928,163 @@ pub fn open(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_only_ignores_start_queue_and_still_tracks_league() {
+        for change in [false, true] {
+            let prompt = QueuePrompt {
+                name: "Account".into(),
+                change,
+                level: None,
+                start_queue: true,
+                roles: LeagueRoles::default(),
+                role_picker: None,
+            };
+            assert!(matches!(prompt.launch(None), Operation::Launch {
+                name, product: Product::League, queue: None, start_queue: false, join: None, ..
+            } if name == "Account"));
+            assert!(matches!(
+                prompt.launch(Some(LeagueQueue::SoloDuo)),
+                Operation::Launch {
+                    queue: Some(LeagueQueue::SoloDuo),
+                    start_queue: true,
+                    join: None,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn blocked_close_banner_names_the_tracked_game() {
+        assert_eq!(
+            close_warning_text(Some(Product::League)),
+            "League is running. Close League first."
+        );
+        assert_eq!(
+            close_warning_text(Some(Product::Tft)),
+            "TFT is running. Close TFT first."
+        );
+        assert_eq!(
+            close_warning_text(Some(Product::Valorant)),
+            "Valorant is running. Close Valorant first."
+        );
+        assert_eq!(
+            close_warning_text(None),
+            "qSwitch is still working. Wait for it to finish before closing."
+        );
+    }
+
+    #[test]
+    fn favourite_background_requires_current_unambiguous_presence() {
+        let favourite = Favourite {
+            name: "Friend".into(),
+            profile: Some("Source".into()),
+        };
+        let mut roster = chat::Roster {
+            status: Some(chat::Status::Ready),
+            friends: vec![chat::Friend {
+                name: "Friend".into(),
+                online: true,
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            favourite_presence(&favourite, Some("SOURCE"), Some("Source"), &roster),
+            Some(true)
+        );
+        roster.friends[0].online = false;
+        assert_eq!(
+            favourite_presence(&favourite, Some("Source"), Some("Source"), &roster),
+            Some(false)
+        );
+        assert_eq!(
+            favourite_presence(&favourite, Some("Other"), Some("Other"), &roster),
+            None
+        );
+        assert_eq!(
+            favourite_presence(&favourite, Some("Source"), Some("Other"), &roster),
+            None
+        );
+        roster.status = Some(chat::Status::Failed);
+        assert_eq!(
+            favourite_presence(&favourite, Some("Source"), Some("Source"), &roster),
+            None
+        );
+        roster.status = Some(chat::Status::Ready);
+        roster.friends.push(roster.friends[0].clone());
+        assert_eq!(
+            favourite_presence(&favourite, Some("Source"), Some("Source"), &roster),
+            None
+        );
+    }
+
+    #[test]
+    fn favourite_status_only_use_the_selected_source_account() {
+        let mut favourite = Favourite {
+            name: "Friend".into(),
+            profile: Some("Source".into()),
+        };
+        assert!(favourite_uses_active_account(&favourite, Some("SOURCE")));
+        assert!(!favourite_uses_active_account(&favourite, Some("Other")));
+        assert!(!favourite_uses_active_account(&favourite, None));
+        favourite.profile = None;
+        assert!(favourite_uses_active_account(&favourite, Some("Active")));
+        assert!(!favourite_uses_active_account(&favourite, None));
+    }
+
+    #[test]
+    fn favourite_lobby_launch_uses_source_account_without_guessing_names() {
+        let favourite = Favourite {
+            name: "Alpha".into(),
+            profile: Some("SOURCE".into()),
+        };
+        let profiles = vec!["Source".into(), "Active".into()];
+        let mut roster = chat::Roster {
+            status: Some(chat::Status::Ready),
+            friends: vec![chat::Friend {
+                name: "Alpha".into(),
+                puuid: "friend-a".into(),
+                online: true,
+                league_party: Some(chat::LeagueParty {
+                    id: "party-a".into(),
+                    label: "Flex",
+                }),
+                ..chat::Friend::default()
+            }],
+        };
+        let (profile, target, label) =
+            favourite_join(&favourite, &roster, Some("Active"), &profiles).unwrap();
+        assert_eq!(profile, "Source");
+        assert_eq!(target.puuid, "friend-a");
+        assert_eq!(target.party_id, "party-a");
+        assert_eq!(label, "Flex");
+        let legacy = Favourite {
+            profile: None,
+            ..favourite.clone()
+        };
+        assert_eq!(
+            favourite_join(&legacy, &roster, Some("Active"), &profiles)
+                .unwrap()
+                .0,
+            "Active"
+        );
+        assert!(favourite_join(&legacy, &roster, None, &profiles).is_none());
+        assert!(favourite_join(&favourite, &roster, Some("Active"), &profiles[1..]).is_none());
+        roster.status = Some(chat::Status::Failed);
+        assert!(favourite_join(&favourite, &roster, Some("Active"), &profiles).is_none());
+        roster.status = Some(chat::Status::Ready);
+        roster.friends[0].online = false;
+        assert!(favourite_join(&favourite, &roster, Some("Active"), &profiles).is_none());
+        roster.friends[0].online = true;
+        let mut duplicate = roster.friends[0].clone();
+        duplicate.puuid = "friend-b".into();
+        roster.friends.push(duplicate);
+        assert!(favourite_join(&favourite, &roster, Some("Active"), &profiles).is_none());
+        roster.friends.pop();
+        roster.friends[0].league_party = None;
+        assert!(favourite_join(&favourite, &roster, Some("Active"), &profiles).is_none());
+    }
 
     #[test]
     fn resetting_waits_for_manual_sign_in() {
@@ -3832,11 +5140,9 @@ mod tests {
     #[test]
     fn league_role_icons_decode() {
         for role in LeagueRole::ALL {
-            for blue in [false, true] {
-                let size = role_icon(role, blue).size(0);
-                assert_eq!(size.width.0, 136);
-                assert_eq!(size.height.0, 136);
-            }
+            let size = role_icon(role).size(0);
+            assert_eq!(size.width.0, 136);
+            assert_eq!(size.height.0, 136);
         }
     }
 
@@ -3853,20 +5159,38 @@ mod tests {
         ));
 
         let (action, label, _, change) = launch_button(active, "A", Product::League);
-        assert_eq!(label, "LAUNCH LEAGUE");
+        assert_eq!(label, "LEAGUE");
         assert!(!change);
         assert!(matches!(
             action,
             UiAction::Launch(name, Product::League) if name == "A"
         ));
 
+        let (action, label, _, change) = launch_button(active, "B", Product::Tft);
+        assert_eq!(label, "TFT");
+        assert!(!change);
+        assert!(matches!(
+            action,
+            UiAction::Launch(name, Product::Tft) if name == "B"
+        ));
+
         let (action, label, _, change) = launch_button(active, "B", Product::Valorant);
-        assert_eq!(label, "LAUNCH VALORANT");
+        assert_eq!(label, "VALORANT");
         assert!(!change);
         assert!(matches!(
             action,
             UiAction::Launch(name, Product::Valorant) if name == "B"
         ));
         assert!(!launch_button(None, "B", Product::League).3);
+
+        let active = Some(("A", Product::Tft));
+        let (action, label, icon, change) = launch_button(active, "B", Product::Tft);
+        assert_eq!(label, "CHANGE ACCOUNT");
+        assert_eq!(icon, Icon::Refresh);
+        assert!(change);
+        assert!(matches!(
+            action,
+            UiAction::ChangeAccount(name, Product::Tft) if name == "B"
+        ));
     }
 }

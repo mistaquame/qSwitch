@@ -1,149 +1,160 @@
 # qSwitch agent guide
 
-qSwitch is a native Windows desktop app in Rust + GPUI. It launches League of Legends or Valorant under a chosen Riot account by swapping the Riot Client's local session data between saved profiles.
+Native Windows Rust + GPUI app: save Riot Client sessions and launch League, TFT or Valorant under a chosen profile. One executable; no Playnite, Electron/WebView, Godot or background service. Reuse existing modules; avoid unrequested dependencies, frameworks, settings or abstractions.
 
-Read [DESIGN.md](DESIGN.md) before changing UI. It holds the visual language derived from getartcraft.com (tokens, type, components, motion). Keep DESIGN.md updated whenever UI or visual design changes, and keep this AGENTS.md updated whenever the code layout, build/test commands, or behavior described here changes.
+Read [DESIGN.md](DESIGN.md) before UI work; update it for visual changes. Update this guide when documented behaviour, layout or build commands change. Riot behaviour reference: `F:\Programmiershit\hermesstuff\RiotSwitcher\RiotSwitcher.cs`; port Riot logic only, not Playnite integration/packaging.
 
-The behavioral reference is the Playnite C# plugin at `F:\Programmiershit\hermesstuff\RiotSwitcher\` (mainly `RiotSwitcher.cs`). Port its Riot Client logic; leave behind everything Playnite-specific (SDK events, game database entries, sidebar items, plugin settings, `.pext` packaging).
-
-## Goal and scope
-
-- A normal GPUI window that lists saved profiles, each with a **League** and a **Valorant** launch button.
-- **Add profile** captures the currently logged-in Riot session as a profile named by the signed-in Riot ID (`gameName#tagLine`), with an optional profile note shown next to the name. Each row has a square note button before League launch to edit or clear that profile's note.
-- **Prepare for new account** safely resets the active local Riot login so the user can log into another account.
-- **Delete profile** removes a saved profile after confirmation.
-- Drag a profile's number badge onto another row to reorder profiles; the order is saved in `profile-order.txt` beside `Profiles\` and numbers renumber to match.
-- One native executable. No Playnite, no Godot, no Electron/WebView, no background service. Windows only.
-
-## Riot integration contract
-
-| Item | Value / behaviour |
-|---|---|
-| Active session data | `%LOCALAPPDATA%\Riot Games\Riot Client\Data` |
-| Profile storage | `%APPDATA%\qSwitch\Profiles\<ProfileName>\` (resolve via known folders, not baked env strings) |
-| Riot Client path | Read `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Riot Game Riot_Client.` → `InstallLocation` → `RiotClientServices.exe`. Fallback: `C:\Riot Games\Riot Client\RiotClientServices.exe`. If neither exists, show an error; don't guess. |
-| League launch args | `--launch-product=league_of_legends --launch-patchline=live --allow-direct-launch` |
-| Valorant launch args | `--launch-product=valorant --launch-patchline=live --allow-direct-launch` (reference has no Valorant play action; verify against the live client if launch behaviour changes) |
-| League game process | `LeagueClient` |
-| Valorant game process | `VALORANT-Win64-Shipping` |
-| Processes to kill before touching `Data` | `RiotClientServices`, `RiotClientUx`, `RiotClientUxRender`, `Riot Client`, `RiotClientElectron`, `RiotClientCrashHandler`, `LeagueClient`, `LeagueClientUx`, `LeagueClientUxRender`, `League of Legends`, `VALORANT-Win64-Shipping`, `VALORANT` |
-
-`--allow-direct-launch` matters: without it Riot's 2026 client just opens the Riot Client home page. Keep Riot's process names, registry key and launch arguments in one place in `src/riot.rs`.
-
-### Lifecycle
-
-All operations below start by closing the Riot processes in the table and **waiting until they are actually gone** (retry with a timeout; the reference sleeps 1s). If a file is still locked, retry briefly and then fail with the real error — never continue as if the copy succeeded.
-
-1. **Save current session (Add profile)**
-   - Read the signed-in Riot ID from Riot Client's local API (`/player-account/aliases/v1/display-name`, falling back to the session `userInfo`) and use it as the profile name; ask only for an optional note (max 80 characters, single line). Validate the derived name as below; if a profile with that name exists (case-insensitive), ask before overwriting.
-   - Kill Riot processes and wait.
-   - Recursively copy the active `Data` folder to `Profiles\<name>`. Missing `Data` is an error: the user must run Riot Client once and log in first.
-   - Never make the user click "Sign Out" first; that revokes the token server-side. The "Prepare for new account" flow exists for that reason, and the Riot Client must have **Stay signed in** checked when the account was logged in.
-
-2. **Prepare for new account**
-   - Confirm with the user (clears the active local session).
-   - Kill Riot processes and wait.
-   - Delete the active `Data` folder. **Do not touch `Profiles\`.**
-   - Start `RiotClientServices.exe` with no arguments so the user can log into the next account. There is nothing left to launch afterward; the user comes back and adds a profile.
-   - The old tokens still exist in saved profiles; nothing is revoked on Riot's servers.
-
-3. **Launch (League or Valorant under a profile)**
-   - Refuse to launch while another operation or a tracked game launch is in progress.
-   - Profile folder must exist; otherwise show an error and do not launch.
-   - Kill Riot processes and wait.
-   - Replace active `Data` with the profile folder's contents (delete active `Data`, copy profile → active). If the swap fails, stop and report — never launch with the wrong session.
-   - Spawn `RiotClientServices.exe` with the product's launch arguments.
-   - For League launches, first ask which queue to enter: Solo/Duo (420), Flex (440), ARAM (450), or Arena (1700). On the left of the queue buttons are two 48px square icon-only role selectors (primary and secondary, default TOP/JUNGLE) using League's role icons; clicking one reveals all six role icons (TOP, JUNGLE, MID, BOT, SUPPORT, FILL), and choosing the other box's role swaps them. The dialog has a **START THE QUEUE** checkbox, unchecked by default: unchecked creates the lobby only, checked also starts matchmaking. Wait for `/lol-lobby/v2/eligibility/initial-configuration-complete` to return `true` before creating the lobby, then create through the League Client local API (`/lol-lobby/v2/lobby`), set role preferences for Solo/Duo and Flex (`/lol-lobby/v2/lobby/members/localMember/position-preferences`), and, only when checked, start matchmaking (`/lol-lobby/v2/lobby/matchmaking/search`), retrying transient HTTP 423 lock responses. Never auto-accept ready checks; the user accepts manually. Queue setup failures must not skip tracking or backup; report them when the game exits.
-   - Wait for the game process (`LeagueClient` or `VALORANT-Win64-Shipping`) to appear, then track it until exit. Time out with a clear error if the game never starts.
-   - While the launched product's game is open, that product's profile buttons become **CHANGE ACCOUNT** instead of being greyed out: pressing one closes the running game and Riot Client, backs up the current profile, and launches the selected profile's game once cleanup finishes. League **CHANGE ACCOUNT** asks for the queue first. Other actions stay disabled until the game exits.
-   - While the game runs, capture the League icon and `summoner_level` from Riot Client's loopback session API; for League launches only, also poll the League Client's local API (`/lol-ranked/v1/current-ranked-stats`) for the Solo/Duo tier and division. Do not record metadata for games that never started.
-   - Track a launched game with `%APPDATA%\qSwitch\active-launch.txt` (profile name and product only, no credentials) from before spawning until the backup attempt. If qSwitch is closed while the tracked game is still running and is reopened, it detects the marker and running game process, resumes tracking as that profile, keeps CHANGE ACCOUNT available, and still backs up on exit. If the marker's game is gone or its profile is missing, clear the marker and warn instead of guessing which session to back up. If another game is running without a marker, try matching the signed-in Riot ID against saved profile names and resume that profile; otherwise warn that it was launched outside qSwitch.
-
-4. **Backup on game exit**
-   - After the tracked game process exits, wait ~2s for Riot to flush its session files, then copy active `Data` → `Profiles\<name>` (overwriting the old backup).
-   - Then kill the remaining Riot processes (reference does this as cleanup).
-   - Only back up into the profile that was launched. A failed backup must be shown to the user, not swallowed.
-   - After a successful backup, save the latest captured League icon and (for League launches) the latest captured League level and Solo/Duo rank under `qSwitch\Avatars` and `qSwitch\Levels`. Deleting a profile clears all of them; overwriting a profile clears the old level and rank because the new session has not started League. The UI shows the rank after the level, e.g. `LEAGUE LVL 472 · EMERALD 1`, when available.
-   - If qSwitch is closed while a game is still running, backup cannot happen; warn on quit or keep the app alive until backup completes.
-
-5. **Delete profile**
-   - Confirm, then delete `Profiles\<name>`. Never delete the active `Data` folder here.
-
-### Safety and data rules
-
-- **Profile names become folder names.** Trim whitespace; reject empty names, `.`/`..`, control characters, any of `<>:"/\|?*`, trailing dots/spaces, and Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Compare names case-insensitively. Reject rather than silently sanitize, so the user can see what will be stored.
-- **Profiles contain live Riot session tokens.** Never log file contents, token values or settings-file dumps (log profile names and errors only), never send them over the network, never commit them. `.gitignore` `Profiles/` and any local test fixtures. Cached avatars, `Levels/` metadata and `Notes/` profile notes live outside `Profiles/` and must contain only image/numeric/rank/note metadata, `active-launch.txt` may hold only the product key and profile name, never credentials or raw API responses.
-- Don't delete the active `Data` folder unless it is immediately replaced from a valid saved profile, or the user confirmed "Prepare for new account".
-- Avoid destroying a good profile backup with a half-finished copy: copy into a temp directory next to the target and swap/replace only on success. If replacing fails, leave the previous backup intact.
-- Long-running work (process waits, recursive copies, polling for game exit) runs off the GPUI UI thread; disable the action buttons while busy so two operations can't interleave.
-
-## Planned layout
+## Files and runtime
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | Windows subsystem attribute, GPUI `Application` entry, window creation, single-instance guard if needed |
-| `src/riot.rs` | All Windows side effects: registry lookup of `RiotClientServices.exe`, process kill/wait, recursive folder copy/delete, spawn Riot Client, launch-arg constants |
-| `src/profiles.rs` | Profile store (`list`, `save`, `overwrite`, `delete`, `swap_in`, `backup`), name validation, paths; takes explicit paths/roots so it is testable without touching real Riot data |
-| `src/ui.rs` | GPUI state/view: `Theme`, bundled font registration, stroke icons, title strip, profile list, dialogs, add/prepare/delete actions, busy + status/error display |
-| `src/particles.rs` | Optional interactive canvas particle background, its config/master switch (`ENABLED`), 30 FPS timer loop and mouse repulsion |
-| `assets/fonts/` | Bundled static fonts (Archivo, Inter, Instrument Serif Italic, Geist Mono); SIL OFL 1.1, see `LICENSES/FONTS-OFL-1.1.txt` |
-| `assets/icon.svg`, `assets/icon.ico`, `assets/icon.rc`, `build.rs` | App icon source and Windows executable resource, used by Explorer and the GPUI window |
-| `src/role-icons/` | League role position PNGs (gold + blue variants) embedded with `include_bytes!` for the queue role picker |
-| `LICENSES/` | Third-party license texts (GPUI Apache-2.0, bundled fonts OFL 1.1) |
-| `Cargo.toml` | `gpui` (pin the 0.3.x minor), `winreg` for the registry lookup, `windows-sys` (or `windows`) for process control |
+| `src/main.rs` | GPUI entry/window, single instance, release Windows subsystem |
+| `src/riot.rs` | Windows/process/filesystem side effects, registry/client lookup, launch constants, loopback/HTTPS APIs, tracking, queue/join automation |
+| `src/profiles.rs` | Store CRUD/swap/backup, validation, paths/persistence; explicit roots for safe tests |
+| `src/chat.rs` | In-memory Riot authentication, TLS XMPP roster/presence and party metadata |
+| `src/deceive.rs` | In-process config/chat proxy, affinity, offline rewrite, certificate cache |
+| `src/ui.rs` | GPUI entities/actions/dialogs, fonts/icons, `Theme`/`APP_HUES`; single colour-token source |
+| `src/particles.rs`, `src/devlog.rs` | Optional particle layer; debug logging without credentials |
+| `assets/fonts/`, `LICENSES/` | Archivo, Inter, Instrument Serif Italic, Geist Mono; font OFL and GPUI Apache licences |
+| `assets/icon.{png,svg,ico,rc}`, `build.rs` | q Mark PNG master, SVG wrapper and multi-size executable/window icon resources |
+| `src/role-icons/` | Embedded League role PNGs, desaturated when decoded |
+| `third_party/gpui_platform_windows/` | GPUI 0.3.0 demand-driven-frame patch; see `third_party/README.md` |
+| `Cargo.toml`, `rust-toolchain.toml` | Dependencies/GPUI 0.3.x pin, backend patch, Rust 1.100.0, edition 2024, `x86_64-pc-windows-msvc` |
 
-Keep the module split small; don't add a state framework, plugin layer or config file nobody asked for. The app has no settings beyond the profile list.
+Use GPUI entities and `cx.notify()`. Process waits, copies and network/game polling run off the UI thread via the background executor/OS threads. Use explicit `Command` arguments and Win32/`winreg`, not shell strings or parsed `tasklist`/`reg query`. Check APIs against the pinned GPUI source/version before changing view code. Keep `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in `main.rs`.
 
-### GPUI notes
+## Storage and safety
 
-- Target `x86_64-pc-windows-msvc` (installed toolchain: `stable`, 1.98.1). Use Rust edition 2024. Set `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in `main.rs` so release builds don't flash a console.
-- GPUI APIs move between minor versions. Check the docs/source for the version pinned in `Cargo.toml` (`docs.rs/gpui/<version>`) before writing view code; don't copy snippets from older GPUI apps or Zed source blindly.
-- Hold app state in GPUI entities (`Entity<...>`, `cx.notify()`), and run Riot operations through GPUI's background executor (plus a plain OS thread where blocking Win32 waits are simpler), then post results back to the UI. Never block the render/event loop on `sleep`, process waits or folder copies.
-- Use explicit arguments with `Command`; never build shell command strings. Prefer Win32 APIs / `winreg` over parsing `tasklist`/`reg query` output.
-- Keep UI simple: profile list with League/Valorant launch, buttons for Add current profile / Prepare for new account / Delete, one status line for progress and errors. Disable destructive or launch buttons while an operation is running. Dialogs confirm destructive actions with action-specific button labels, support Escape/Cancel/scrim-click dismissal, and show account-name validation errors inline; focus ring styling must not shift layout. Keep `Theme`/`APP_HUES` in `src/ui.rs` as the single source for semantic colors instead of adding inline hexes.
-- Fonts are embedded with `include_bytes!` from `assets/fonts/` and registered through `cx.text_system().add_fonts` in `ui::open`; if registration fails, the font helpers fall back to Segoe UI / Georgia / Consolas. Don't put session data, profile fixtures or Riot assets under `assets/`.
-- At startup qSwitch queries the public GitHub Releases API (`api.github.com/repos/mistaquame/qSwitch/releases/latest`) off the UI thread and, when a newer `vX.Y.Z` release exists, shows a dismissible update banner. **OPEN RELEASE** opens the validated GitHub release URL via `ShellExecuteW`; **LATER** dismisses it. The repo must stay public for unauthenticated checks to work, and release tags must match the version in `Cargo.toml`. Never send profile or session data in the check.
-- The particle background in `src/particles.rs` is an `Entity<ParticleField>` mounted behind the transparent `frame` inside `main`. It only notifies its own entity at ~30 FPS, pauses when inactive/minimized, is skipped under reduced motion, and is disabled by `particles::ENABLED = false` (no entity, no frames). Keep mouse handlers off the particle layer so clicks, focus and typing are unaffected.
+Resolve Windows known folders; paths below describe locations, not baked environment strings.
 
-## Build and check
+| Location | Contents |
+|---|---|
+| `%LOCALAPPDATA%\Riot Games\Riot Client\Data` | Active Riot session |
+| `%APPDATA%\qSwitch\Profiles\<name>\` | Saved sessions, including live tokens |
+| Beside `Profiles\`: `active-profile.txt`, `profile-order.txt` | UI-selected profile; badge-drag order/renumbering |
+| `favourites.txt` | Global `friend<TAB>source-profile` lines; accept legacy source-less names |
+| `appear-offline.txt`, `active-launch.txt` | `on`/`off`; tracked product key + profile name only |
+| `Avatars\`, `Levels\`, `Notes\` | Image/numeric/rank/note metadata only, outside session folders |
+| `Deceive\localhostCert.pfx` | Cached proxy certificate |
 
-Run from the project root:
+- Names become folders: trim; reject empty, `.`/`..`, controls, `<>:"/\|?*`, trailing dots/spaces and Windows device names (`CON/PRN/AUX/NUL`, `COM1`?`COM9`, `LPT1`?`LPT9`). Compare case-insensitively; reject rather than sanitize. Notes: optional, single line, max 80 characters.
+- Never log/commit/upload profile contents, settings dumps, credentials, raw API bodies, auth/presence stanzas or proxy headers. Log profile names, session lifecycle and error text only. Ignore `Profiles/` and local fixtures in Git; keep session data, fixtures and Riot assets out of `assets/`.
+- Roster access/refresh/entitlements/PAS tokens stay in RAM and never update saved profiles or metadata. Send credentials only for the required Riot authentication/forwarding paths below, never arbitrary endpoints.
+- Serialize operations; disable conflicting actions while busy. Before session mutation close the configured Riot/game processes and **wait until gone**, retrying to a timeout. Retry file locks briefly, then report the real failure; never continue after a failed copy/swap.
+- Delete active `Data` only for an immediate swap from a valid profile or confirmed **Prepare for new account**. Delete-profile must never remove active `Data`.
+- Save/overwrite/backup through a temporary sibling directory, replacing only after a complete copy; preserve the previous good backup if replacement fails. Active selection must survive `.qswitch-txn-*` staging windows.
 
-```powershell
-cargo fmt
-cargo check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run
-```
+## Riot constants
 
-After any code change, rebuild and restart the running dev instance (`qswitch.exe` started by `cargo run`) so the user is testing the latest build, then say that it was restarted. If qSwitch is busy tracking a game or another operation, wait for it to finish and back up instead of killing it mid-operation; an idle dev instance can be closed and started again with `cargo run`.
+Keep process names, registry key and launch args centralized in `src/riot.rs`.
 
-Tests must not touch the real Riot install, `%LOCALAPPDATA%`, `%APPDATA%` or running processes. Cover:
+Client lookup: `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Riot Game Riot_Client.` ? `InstallLocation` ? `RiotClientServices.exe`; fallback `C:\Riot Games\Riot Client\RiotClientServices.exe`. Error if neither exists; do not guess.
 
-- Profile-name validation (valid names, case-insensitive collision, separators, `..`, reserved names, trailing dot/space).
-- Save/overwrite/swap/backup/delete against temporary directories passed in explicitly, including missing `Data` and existing-profile overwrite refusal paths.
-- Launch argument construction for both products, League queue IDs/lobby payloads and gameflow phase parsing.
+All products use `--launch-patchline=live --allow-direct-launch` (without direct-launch the 2026 client opens its home page).
 
-## Manual verification (only when asked; mutates real Riot data)
+| Product | `--launch-product=` | Tracked process |
+|---|---|---|
+| League | `league_of_legends` | `LeagueClient` |
+| TFT | `teamfighttactics` | `TFTClient-Win64-Shipping` |
+| Valorant | `valorant` | `VALORANT-Win64-Shipping` |
 
-1. Build and run `cargo run`.
-2. With Riot Client logged into account A ("Stay signed in" checked), click **Add profile** → `A`; confirm `%APPDATA%\qSwitch\Profiles\A` is populated.
-3. Click **Prepare for new account**; confirm Riot Client opens on a fresh login and profile `A` is still intact.
-4. Log into account B ("Stay signed in"), add profile `B`.
-5. Launch League from `A`, then from `B`, picking a queue in the prompt; confirm each game starts signed into the right account, enters the chosen lobby and starts matchmaking, and the Riot Client process was not just focused instead. Accept the ready check manually.
-6. Close the game; confirm `Profiles\<name>` was refreshed (newer timestamps) and Riot processes were cleaned up.
-7. Repeat with Valorant for at least one profile.
-8. Delete a profile and confirm only its folder is removed.
+Close/wait list: `RiotClientServices`, `RiotClientUx`, `RiotClientUxRender`, `Riot Client`, `RiotClientElectron`, `RiotClientCrashHandler`, `LeagueClient`, `LeagueClientUx`, `LeagueClientUxRender`, `League of Legends`, `TFTClient`, `TFTClient-Win64-Shipping`, `VALORANT-Win64-Shipping`, `VALORANT`.
+
+## Session lifecycle
+
+- **Add profile:** read Riot ID via `/player-account/aliases/v1/display-name`, fallback session `userInfo`; derive `gameName#tagLine`, validate, ask only for a note, confirm case-insensitive overwrite. Then close/wait and copy active `Data` to the profile. Missing `Data` is an error. Require **Stay signed in**; never ask users to **Sign Out**, which revokes saved tokens.
+- **Prepare for new account:** confirm clearing the local login; close/wait, delete active `Data` only, start Riot Client without args. Saved profiles/tokens remain intact and unrevoked; user logs in and returns to Add.
+- **Launch:** require an existing profile and no conflicting operation/tracked launch. If offline mode is on, finish proxy/DNS/certificate setup **before** closing Riot or touching `Data`; failure leaves the active session untouched. Close/wait, swap profile ? active `Data`; abort on failure. Write the launch marker before spawning with product args (+ config URL when offline). Wait up to 3 minutes for the tracked process, then track until exit. Never record metadata for a game that did not start.
+- **CHANGE ACCOUNT:** while a product runs, its launch buttons become CHANGE ACCOUNT; other conflicting actions remain disabled. Choose League start options first (TFT/Valorant switch directly), stop the old game/client, back up its profile, and launch the new profile only after successful cleanup.
+- **Exit/backup:** after the tracked process exits, wait ~2s for session flush; back up active `Data` into **that launched profile only**, then close remaining Riot processes. Report backup/cleanup failures. Keep the marker until the backup attempt. After successful backup, persist the captured League icon and, for League launches, level and Solo/Duo rank (`/lol-ranked/v1/current-ranked-stats`). Show e.g. `LEAGUE LVL 472 ? EMERALD 1`; do not invent missing metadata. Delete clears metadata/notes; overwrite clears old level/rank.
+- **Resume:** marker + running product + existing profile resumes tracking/CHANGE ACCOUNT/backup. Missing game/profile or invalid marker: clear and warn, never guess a backup target. A running unmarked game may resume only if its signed-in Riot ID matches a saved profile; otherwise warn it started outside qSwitch. Resumed games cannot attach the offline proxy.
+- Blocked close attempts show a small alert beneath the title strip naming the tracked game ("League is running. Close League first."); other work asks the user to wait. Clear after operation/backup completion.
+- Block/warn on quit during work/tracking, or keep the app alive through backup; forced exit cannot guarantee backup.
+- **Delete:** confirm, remove only that saved profile and metadata; clear its active UI selection.
+
+### League start options and joining
+
+- Dialog: **CLIENT ONLY** or Solo/Duo 420, Flex 440, ARAM Mayhem 2400, Arena 1700. Known level <30 replaces ranked choices with Normal 430/Swiftplay 480. CLIENT ONLY sets `queue: None`, `join: None`, `start_queue: false`, regardless of checkbox; tracking/offline/backup still apply.
+- League start controls are mouse-only: no keyboard activation, tab stops or focus rings; keep Escape dismissal.
+- League dialog footer uses two rows: 48px roles and queue buttons together above, then 48px START THE QUEUE and CLIENT ONLY together below; expanding role choices adds their picker row.
+- Two 48px icon-only role selectors default TOP/JUNGLE, offer TOP/JUNGLE/MID/BOT/SUPPORT/FILL, and swap duplicate selections. **START THE QUEUE** defaults off: create lobby only unless checked. Wait for `/lol-lobby/v2/eligibility/initial-configuration-complete` = `true`; POST `/lol-lobby/v2/lobby`, set Solo/Duo/Flex/Normal roles at `/lol-lobby/v2/lobby/members/localMember/position-preferences`, optionally POST `/lol-lobby/v2/lobby/matchmaking/search`. Retry transient HTTP 423. Never auto-accept ready checks. Queue failures still track/back up and report on exit.
+- Favourite join appears as play + lobby type (Duo/Flex/ARAM/Arena; Normal/Swift/Lobby fallbacks), immediately before ? on the same row. Keep `LeagueParty` ID/label in memory so queue changes update live. Reject ambiguous duplicate friend names/missing source profiles; launch the saved source account, or current roster account for legacy source-less favourites.
+- Join reuses `Operation::Launch` with `Some(LeagueJoin)` and no queue setup. Once summoner/lobby config is ready, recheck `/lol-chat/v1/friends` by PUUID for the **same open party**, POST `/lol-lobby/v2/party/{partyId}/join` on loopback, retry temporary locks, and verify `/lol-lobby/v2/lobby` reports that party. Timeout after 2 minutes/rejection reports immediately but keeps League tracked/backed up. No automatic invites, matchmaking or ready-check acceptance.
+
+## Friends and offline proxy
+
+**Roster (`src/chat.rs`):** extract only `psl ? authorization ? riot-client ? refresh_token` from the active profile's `RiotGamesPrivateSettings.yaml`. Mint access at `auth.riotgames.com/token`, entitlements at `entitlements.auth.riotgames.com/api/token/v1`, PAS at `riot-geo.pas.si.riotgames.com/pas/v1/service/chat`, and fetch `clientconfig.rpg.riotgames.com`. Connect TLS only to Riot-configured `chat.affinities[affinity]` or `chat.host`, `chat.port` (default 5223); map region domains (`euw1 ? eu1.pvp.net`, `na1 ? na2.pvp.net`). Authenticate `X-Riot-RSO-PAS`, bind/session, request `jabber:iq:riotgames:roster`, send presence, heartbeat with one space every 150s. Tokens remain in RAM; expiry reconnects.
+
+Connect eagerly on startup/active-profile selection/offline toggle; UI polls shared roster every 500ms. Refuse connection during any Riot/game process or operation, drop before operations, restart after cleanup when no game remains. Failed chat shows **Friends unavailable**, retries on selection/toggle/picker open, and never blocks launch/swap/backup. Online = non-`unavailable` presence with non-empty `<games>` (includes Riot Mobile/keystone). Offline mode sends `<presence><show>offline</show><status/></presence>` instead of `<presence/>`.
+
+League party payload `<games><league_of_legends><p>` accepts plain/base64 JSON, optionally JSON-string wrapped. Parse nested `pty`; `hosting_*` states are lobbies. Reject closed/full parties, queued/in-game friends, TFT and invalid/beyond-bound IDs; `isPartyOpen: false` overrides stale `ptyType: open`. Never persist/log raw presence or party/PUUID data.
+
+**Proxy (`src/deceive.rs`):** Rust implementation only; never fetch/run `Deceive.exe`. Use random loopback config and TLS-chat ports; append `--client-config-url=http://127.0.0.1:<configPort>`. Rewrite `chat.host/port/affinities` to localhost, choose real upstream via GeoPas/config, rewrite outgoing presence to hide online/game activity. Forward Riot's `Authorization`, `X-Riot-Entitlements-JWT`, User-Agent only to fixed config/GeoPas hosts, chat only to the Riot-configured upstream. Stop proxy when operation/game ends.
+
+Require `deceive-localhost.molenzwiebel.xyz` ? `127.0.0.1`; cache the public certificate from `https://mln.cx/deceive/localhost.pfx` over verified HTTPS. If DNS is missing, UAC-elevate self with `--install-hosts-entry`: append `127.0.0.1 deceive-localhost.molenzwiebel.xyz` only if absent, reject conflicting mappings unchanged, run `ipconfig /flushdns`. Helper must skip GPUI/single-instance mutex; cancellation/setup failure aborts launch before session mutation.
+
+## UI constraints
+
+- Startup window is centered at 1280 x 760px; minimum remains 720 x 640px with responsive action wrapping.
+
+- Small chrome captions use dry humour: title count `03 ALTER EGOS` / `NO ALTER EGOS`, profile caption `SAME PLAYER` plus version. Main copy, action labels, errors and session-safety instructions stay factual.
+
+- Profile buttons: League/TFT/Valorant, square note before League, delete. Row click selects UI-active account (not a session swap); keep its `APP_HUES` tint/top rule visible. Badge drag reorders/renumbers persistently. Hues use a positional six-colour cycle and change on reorder.
+- Favourites show 32px square summoner icons from roster/League presence; public images load off-thread and remain in memory across selection changes. Missing/ambiguous icons use an initial placeholder; no extra account connections or saved-session writes.
+- Favourite rows show subtle green (online) / red (offline) backgrounds instead of dots; unavailable stays neutral grey. Only ready, unambiguous presence from the selected source account is current; legacy source-less favourites use the selection. Non-active accounts remain neutral. Picker dots stay unchanged.
+- Favourites: fixed 260px right column, own header/add/list/scroll, live dots and remove; source account below name. Picker shows active account in header, filters by display name, sorts online first, hides favourites, stays open after adding.
+- Confirm delete/overwrite/prepare with action-specific labels. Support Escape/Cancel/scrim dismissal (including cancelling League CHANGE ACCOUNT); show validation inline. Disable conflicting launch/destructive controls and offline switch during dialogs/operations. Focus rings must not shift layout. Keep one progress/error status line.
+- Embed/register fonts via `include_bytes!`/`cx.text_system().add_fonts` in `ui::open`; fall back to Segoe UI/Georgia/Consolas on failure.
+- At startup, check `api.github.com/repos/mistaquame/qSwitch/releases/latest` off-thread, with no profile/session data. Newer `vX.Y.Z`: dismissible banner, validated GitHub URL opened by `ShellExecuteW` (**OPEN RELEASE**), **LATER** dismisses. Repository stays public; tags match Cargo version.
+- Favourites uses 24 orange particles (main canvas: 80) in a separate particle entity behind its contents, clipped to the column, with the same motion and lifecycle rules.
+- Particles: `Entity<ParticleField>` behind transparent frame; only its own entity notifies at ~30 FPS. Pause inactive/minimized, skip reduced motion; `particles::ENABLED = false` means no entity/frames. No particle mouse handlers that interfere with input.
+
+## Releases
+
+- When publishing a new tagged GitHub release, include a very condensed changelog in the release description: a short bullet-point list of the main user-visible changes since the previous release, one brief line per change. Summarize actual changes; omit commit dumps and implementation details. Keep the release tag aligned with the Cargo version. Store the notes in `.github/release-notes/<tag>.md`; the tag workflow requires this file and publishes it with `qswitch.exe`.
+
+## Build and verification
+
+From project root: `cargo fmt`, `cargo check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo run`.
+
+For changes to the vendored GPUI backend, also run `cargo test -p gpui_platform_windows --lib -- --skip platform::tests::test_clipboard`; root app tests do not run dependency tests.
+
+After code changes, rebuild/restart the running `cargo run` dev instance and report restart. Close an idle instance only; if tracking/busy, wait for completion and backup instead of killing it. Documentation-only changes need no app restart.
+
+Tests use explicit temporary roots; **never touch real Riot installs, AppData or running processes**. Cover:
+
+- Name validation/case collisions; save/overwrite refusal/missing Data/swap/backup/delete and staging safety.
+- Product args/offline config URL, queue IDs/payloads/roles/gameflow, CLIENT ONLY ignoring matchmaking.
+- Offline persistence, hosts append/conflicts, config host/port/affinity/fallback/JWT, presence rewrite/split stanzas.
+- Active-profile persistence/deletion/staging survival, favourites validation/load/save/legacy sources.
+- Refresh-token extraction/form encoding, chat endpoints/region domains, XMPP splitting/roster/presence/self exclusion/unavailable/offline gating.
+- Plain/encoded/wrapped party parsing, closed/full/invalid parties, source-account choice/duplicate names, queue labels/live changes, same-friend/same-party revalidation.
+
+**Manual checks only when asked (mutate real sessions):** save A (Stay signed in), prepare without losing A, sign in/save B; launch both into correct League lobbies with roles and optional matchmaking (accept ready checks manually), test CLIENT ONLY/CHANGE ACCOUNT; exit and verify backup/cleanup/resume; repeat Valorant/TFT and verify standalone TFT product/process/direct-launch; delete without touching active Data; test picker/header/search/add/live dots, offline visibility from another client, roster stop/restart through games, and favourite joining/source account/stale or full party failures.
+
+**Known limits:** Riot chat/private LCU can change; handshake verified 2026-12-25, encoded Flex-party detection 2026-12-26. Actual friend-lobby joining still needs live verification; a party can close/fill during startup. Standalone TFT launching needs live verification; Valorant has no reference play action, so verify client behaviour when changing it. Keep failures visible without sacrificing tracking/backup.
 
 ## Ponytail
 
-Use the `ponytail` skill (`~/.agents/skills/ponytail/SKILL.md`) on coding tasks in this repo: the smallest complete change that fully solves the task, reusing existing modules and patterns in `src/` before adding new code, dependencies or abstractions. Levels are `lite`, `full` (default) and `ultra` (`/ponytail lite|full|ultra`); it stays active for the session until the user says "stop ponytail" or "normal mode". End replies with one or two lines on what was skipped or not checked, and any risk the user must know. Never cut validation at trust boundaries, error handling that prevents data loss, security of session-token files, or anything the user asked for, and leave a small check for new non-trivial logic.
+Apply `~/.agents/skills/ponytail/SKILL.md` on coding tasks: smallest complete change, reuse existing code, no speculative layers. Default `full`; `/ponytail lite|full|ultra` persists until ?stop ponytail?/?normal mode?. Read once; retain required validation, data-loss prevention, token security and user scope. Add a small check for new nontrivial logic. End replies with 1?2 lines on unchecked/skipped work and material risk.
 
 ## Context Mode
 
-Use Context Mode (MCP server `context-mode` in Orca; tools `ctx_execute`, `ctx_execute_file`, `ctx_batch_execute`, `ctx_index`, `ctx_search`, `ctx_fetch_and_index`, `ctx_stats`, `ctx_doctor`, `ctx_upgrade`, `ctx_purge`, `ctx_insight`; skills `ctx-*` in `~/.agents/skills/`) to keep large output out of the conversation. When a step counts, sums, filters or finds something in over about 20 lines (cargo build/clippy/test output, logs, large JSON, long files), run it with `ctx_execute` or `ctx_batch_execute` and print only the answer; a large result is indexed and cut to its best-matching parts, with `ctx_search` for the rest. Index durable project knowledge with `ctx_index` and query it with `ctx_search` instead of re-reading whole files. Use `ctx_stats` to report savings and `ctx_doctor` when the install looks broken. Normal tools are still fine for small output and edits — do not force `ctx_execute` on tiny results.
+Use Context Mode (`context-mode` MCP and relevant `ctx-*` skills in `~/.agents/skills/`) only when it is likely to save more conversation tokens than its instructions, tool calls and results consume. The goal is net token savings, not MCP usage. This repo's selective-use instruction takes precedence over skill guidance that routes every command through Context Mode.
+
+- Use direct tools for small reads, edits, `git status`, known file locations and narrow `rg` searches. Do not wrap already-small output in another tool call.
+- Use `ctx_execute`, `ctx_execute_file` or `ctx_batch_execute` to process potentially large build/test output, logs, diffs, JSON or long files. Filter inside the execution and print only the needed findings: exit status, failure details, relevant line numbers and a short test summary. Do not dump whole files or rely on automatic truncation to reduce them afterward.
+- Batch independent questions about the same data. Reuse results already in the conversation; do not read or index them again. Index a file/document only when repeated queries are likely to cost less than repeated reads. Search with specific terms, a source filter and a small result limit.
+- Discover only the tool needed and read only the applicable skill, once per conversation. Reuse loaded instructions; do not enumerate tool catalogs or load every `ctx-*` skill.
+- Do not routinely call `ctx_stats`, `ctx_doctor`, `ctx_insight`, `ctx_upgrade` or `ctx_purge`, or report savings after tasks. Use stats when the user asks; diagnose a concrete tool failure only if doing so helps finish the task. Treat reported token/cost savings as estimates, not verified billing savings.
+- Never index session-token files, raw Riot API responses, credentials or presence stanzas. Token savings must not reduce required validation, tests or error handling.
 
 ## Codebase Memory MCP
 
-Use Codebase Memory MCP (`codebase-memory-mcp`) for structural questions once source exists, especially shared helpers, callers and change impact. No project is indexed yet; after the first `src/` code lands, call `index_repository` on the project root (`F:\Programmiershit\hermesstuff\qSwitch`) and re-index after structural changes (qSwitch is not a git repo, so there is no automatic watch). Run `index_status` for readiness and flagged files, and `check_index_coverage` on the exact paths you plan to cite before trusting graph results. Use `search_graph` to find symbols, `trace_path` for callers, callees and data flow, `get_architecture` for structure, `get_code_snippet` for exact source and `query_graph` for Cypher; use `detect_changes` to map an uncommitted diff to affected symbols and callers. Confirm Riot Client/registry behaviour, GPUI APIs and temp-directory tests against source and real runs; the graph cannot see those. Fall back to direct file search if the graph is incomplete or unavailable.
+Use Codebase Memory (`codebase-memory-mcp`) only when a focused structural query is likely to save tokens over direct source inspection: locating an unknown helper, finding callers or tracing impact across files. Prefer a narrow `rg` search or short source read for known files, literal strings, UI labels and small edits. There is no mandatory graph preflight for each task.
+
+- The project root is `F:\Programmiershit\hermesstuff\qSwitch`. It already has a Git repository and an existing graph index; do not assume it needs initial indexing. Do not re-index after every edit. Refresh only when relevant results are missing/stale and further graph queries justify the cost; otherwise inspect the source directly.
+- Scope `search_graph`/`trace_path` queries to the relevant symbol or file, request only needed fields and start with a small limit (about 3–5 results) and output budget (about 1,000 tokens where supported). Expand only to resolve a specific unanswered question. Avoid whole-project architecture dumps for local changes.
+- Call `index_status` or `check_index_coverage` only when readiness/freshness matters to a graph claim you intend to rely on. Request minimal diagnostics and exact paths. Summarize oversized MCP responses inside the tool orchestration before returning them to the conversation: retain status, freshness and relevant warnings, not full coverage records, edge lists or tool metadata.
+- Treat graph results as navigation hints. Read the relevant source before editing or making correctness claims; graph results cannot establish live Riot behaviour or replace tests. When source verification is sufficient, skip extra graph verification calls.
+- If a query is unhelpful, incomplete or unavailable, use direct search instead of repeatedly diagnosing the MCP. Do not claim measured token savings for Codebase Memory without measurements.

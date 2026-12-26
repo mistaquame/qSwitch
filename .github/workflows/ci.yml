@@ -29,6 +29,7 @@ jobs:
       - run: cargo check --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked -p gpui_platform_windows --lib -- --skip platform::tests::test_clipboard
 
   release:
     name: Build and publish release
@@ -51,8 +52,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
+          notes=".github/release-notes/$tag.md"
+          test -s "$notes"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" target/release/qswitch.exe --clobber
+            gh release edit "$tag" --notes-file "$notes"
           else
-            gh release create "$tag" target/release/qswitch.exe --verify-tag --title "qSwitch $tag" --generate-notes
+            gh release create "$tag" target/release/qswitch.exe --verify-tag --title "qSwitch $tag" --notes-file "$notes"
           fi

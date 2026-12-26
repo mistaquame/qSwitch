@@ -85,6 +85,7 @@ pub struct ParticleField {
     mouse: Option<Point<Pixels>>,
     last_frame: Option<Instant>,
     config: ParticleConfig,
+    color: Option<u32>,
     loop_task: Option<Task<()>>,
 }
 
@@ -97,6 +98,7 @@ impl ParticleField {
             mouse: None,
             last_frame: None,
             config,
+            color: None,
             loop_task: None,
         }
     }
@@ -109,8 +111,15 @@ impl ParticleField {
             mouse: None,
             last_frame: None,
             config,
+            color: None,
             loop_task: None,
         }
+    }
+
+    pub fn with_color_and_count(mut self, color: u32, count: usize) -> Self {
+        self.config.count = count;
+        self.color = Some(color);
+        self
     }
 
     pub fn set_mouse(&mut self, position: Option<Point<Pixels>>) {
@@ -248,7 +257,7 @@ impl ParticleField {
             return;
         }
         let theme = Theme::from_window(window);
-        let color = rgb(theme.accent);
+        let color = rgb(self.color.unwrap_or(theme.accent));
         let origin = bounds.origin;
         if self.config.lines {
             let max_distance = self.config.line_distance;
@@ -316,6 +325,15 @@ mod tests {
         let mut field = ParticleField::with_config(config);
         field.set_bounds(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))));
         field
+    }
+
+    #[test]
+    fn sidebar_density_keeps_the_existing_motion_configuration() {
+        let field = ParticleField::new().with_color_and_count(0xf26b1d, 24);
+        assert_eq!(field.color, Some(0xf26b1d));
+        assert_eq!(field.config.count, 24);
+        assert_eq!(field.config.max_fps, 30.0);
+        assert_eq!(field.config.opacity_range, 0.15..0.35);
     }
 
     #[test]
