@@ -2,6 +2,7 @@
 
 mod chat;
 mod deceive;
+mod desktop;
 mod devlog;
 mod particles;
 mod profiles;
@@ -11,6 +12,19 @@ mod ui;
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    let shortcut = if first.as_deref().and_then(|arg| arg.to_str()) == Some(desktop::LAUNCH_ARG) {
+        let request = args
+            .next()
+            .zip(args.next())
+            .and_then(|(product, name)| desktop::parse_shortcut(name.to_str()?, product.to_str()?));
+        if request.is_none() || args.next().is_some() {
+            riot::show_error("Invalid qSwitch desktop shortcut.");
+            return;
+        }
+        request
+    } else {
+        None
+    };
     if first.as_deref().and_then(|arg| arg.to_str()) == Some(riot::INSTALL_HOSTS_ARG) {
         let code = match riot::install_localhost_hosts_entry() {
             Ok(()) => 0,
@@ -41,6 +55,12 @@ fn main() {
     let _instance = match riot::single_instance() {
         Ok(instance) => instance,
         Err(error) => {
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && let Some((name, product)) = shortcut.as_ref()
+                && desktop::forward_shortcut(name, *product)
+            {
+                return;
+            }
             riot::show_error(&error.to_string());
             return;
         }
@@ -58,6 +78,6 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
-    gpui_platform::application().run(move |cx| ui::open(cx, updated_from));
+    gpui_platform::application().run(move |cx| ui::open(cx, updated_from, shortcut));
     log::info!("app.stop");
 }

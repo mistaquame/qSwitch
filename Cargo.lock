@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "qswitch"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "base64",
  "embed-resource",
@@ -3592,6 +3592,7 @@ dependencies = [
  "tokio",
  "tokio-native-tls",
  "unicode-segmentation",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
  "winreg",
 ]

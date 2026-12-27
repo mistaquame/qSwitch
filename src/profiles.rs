@@ -214,6 +214,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+const SESSION_TRANSACTION_PREFIX: &str = ".qswitch-txn-replace-";
 
 fn temporary(parent: &Path) -> io::Result<PathBuf> {
     loop {
@@ -236,6 +237,65 @@ fn temporary(parent: &Path) -> io::Result<PathBuf> {
             }
         }
     }
+}
+
+fn session_transaction(target: &Path) -> io::Result<PathBuf> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("Missing session folder name."))?;
+    Ok(target.with_file_name(format!("{SESSION_TRANSACTION_PREFIX}{name}")))
+}
+
+fn recover_session(
+    transaction: &Path,
+    target: &Path,
+    before_restore: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    match fs::symlink_metadata(transaction) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    // Validate the transaction before moving or cleaning any of its contents.
+    check_tree(transaction)?;
+    for entry in fs::read_dir(transaction)? {
+        let entry = entry?;
+        if !matches!(entry.file_name().to_str(), Some("new" | "previous"))
+            || !entry.file_type()?.is_dir()
+        {
+            return Err(invalid("Session transaction contains unexpected files."));
+        }
+    }
+    let previous = transaction.join("previous");
+    if previous.try_exists()? {
+        let staged = transaction.join("new").try_exists()?;
+        let installed = match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            result => {
+                result?;
+                true
+            }
+        };
+        match (staged, installed) {
+            (true, false) => {
+                check_tree(&previous)?;
+                before_restore()?;
+                retry(|| fs::rename(&previous, target))?;
+                log::info!("session.recovered target={}", target.display());
+            }
+            (false, true) => check_tree(target)?,
+            _ => {
+                return Err(io::Error::other(format!(
+                    "Cannot safely recover {}. Previous session retained at {}.",
+                    target.display(),
+                    previous.display()
+                )));
+            }
+        }
+    }
+    remove_tree(transaction)
 }
 
 fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
@@ -263,31 +323,36 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
     if source_real.starts_with(&target_real) || target_real.starts_with(&source_real) {
         return Err(invalid("Session source and target must not overlap."));
     }
-    let staging = temporary(parent)?;
+    let transaction = session_transaction(target)?;
+    let staging = transaction.join("new");
+    let old = transaction.join("previous");
+    if target.try_exists()? {
+        check_tree(target)?;
+    }
+    fs::create_dir(&transaction)
+        .map_err(|error| path_error("Cannot begin session transaction", &transaction, error))?;
     log::debug!(
         "session.copy.begin source={} staging={}",
         source.display(),
         staging.display()
     );
-    if let Err(error) = copy_tree(source, &staging) {
+    if let Err(error) = fs::create_dir(&staging).and_then(|()| copy_tree(source, &staging)) {
         log::error!("session.copy.failed error={error}");
-        let cleanup = remove_tree(&staging);
+        let cleanup = remove_tree(&transaction);
         return Err(io::Error::new(
             error.kind(),
             format!("Session copy failed: {error}; staging cleanup: {cleanup:?}"),
         ));
     }
     log::debug!("session.copy.complete target={}", target.display());
-    let old = if target.try_exists()? {
-        check_tree(target)?;
-        let old = temporary(parent)?;
-        fs::remove_dir(&old)?;
+    let had_previous = target.try_exists()?;
+    if had_previous {
         if let Err(error) = retry(|| fs::rename(target, &old)) {
             log::error!(
                 "session.replace.failed target={} error={error}",
                 target.display()
             );
-            let _ = remove_tree(&staging);
+            let _ = remove_tree(&transaction);
             return Err(path_error(
                 "Cannot move previous session aside",
                 target,
@@ -295,18 +360,21 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
             ));
         }
         log::debug!("session.previous.retained path={}", old.display());
-        Some(old)
-    } else {
-        None
-    };
+    }
     if let Err(error) = retry(|| fs::rename(&staging, target)) {
         log::error!(
             "session.install.failed target={} error={error}",
             target.display()
         );
-        let rollback = old.as_ref().map(|old| retry(|| fs::rename(old, target)));
+        let rollback = if had_previous {
+            retry(|| fs::rename(&old, target))
+        } else {
+            Ok(())
+        };
         log::warn!("session.rollback result={rollback:?}");
-        let _ = remove_tree(&staging);
+        if rollback.is_ok() {
+            let _ = remove_tree(&transaction);
+        }
         return Err(io::Error::new(
             error.kind(),
             format!(
@@ -315,17 +383,13 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
         ));
     }
     log::debug!("session.install.complete target={}", target.display());
-    if let Some(old) = old {
-        remove_tree(&old).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "Session saved, but old session cleanup failed at {}: {e}",
-                    old.display()
-                ),
-            )
-        })?;
-    }
+    remove_tree(&transaction).map_err(|e| {
+        path_error(
+            "Session saved, but transaction cleanup failed at",
+            &transaction,
+            e,
+        )
+    })?;
     log::debug!("session.replace.complete target={}", target.display());
     Ok(())
 }
@@ -337,6 +401,34 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn recover_sessions(
+        &self,
+        before_active_restore: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.root.try_exists()? {
+            metadata(&self.root)?;
+            for entry in fs::read_dir(&self.root)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                let Some(name) = file_name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(SESSION_TRANSACTION_PREFIX))
+                else {
+                    continue;
+                };
+                if validate_name(name)? != name {
+                    return Err(invalid("Invalid saved profile transaction name."));
+                }
+                recover_session(&entry.path(), &self.root.join(name), || Ok(()))?;
+            }
+        }
+        recover_session(
+            &session_transaction(&self.active)?,
+            &self.active,
+            before_active_restore,
+        )
+    }
+
     pub fn new(root: PathBuf, active: PathBuf) -> Self {
         Self { root, active }
     }
@@ -893,6 +985,37 @@ impl Store {
     pub fn backup(&self, name: &str) -> io::Result<()> {
         replace_tree(&self.active, &self.profile(name)?)
     }
+    fn last_played_path(&self, name: &str) -> io::Result<PathBuf> {
+        Ok(self
+            .levels_root()?
+            .join(format!("{}.played", validate_name(name)?)))
+    }
+
+    pub fn last_played(&self, name: &str) -> io::Result<Option<u64>> {
+        let path = self.last_played_path(name)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let info = metadata(&path)?;
+        if !info.is_file() || info.len() > 20 {
+            return Err(invalid("Invalid last-played timestamp."));
+        }
+        fs::read_to_string(path)?
+            .parse()
+            .map(Some)
+            .map_err(|_| invalid("Invalid last-played timestamp."))
+    }
+
+    pub fn set_last_played(&self, name: &str, timestamp: u64) -> io::Result<()> {
+        let name = self
+            .existing(name)?
+            .ok_or_else(|| invalid("Saved profile is missing."))?;
+        write_atomic(
+            &self.last_played_path(&name)?,
+            timestamp.to_string().as_bytes(),
+        )
+    }
+
     pub fn delete(&self, name: &str) -> io::Result<()> {
         let path = self.profile(name)?;
         let canonical_name = path
@@ -900,6 +1023,11 @@ impl Store {
             .and_then(|n| n.to_str())
             .ok_or_else(|| invalid("Invalid profile name."))?;
         remove_tree(&path)?;
+        if let Err(error) = retry(|| fs::remove_file(self.last_played_path(canonical_name)?))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("last_played.delete.failed profile={name:?} error={error}");
+        }
         if let Err(error) = self.clear_avatar(canonical_name) {
             log::warn!("avatar.delete.failed profile={name:?} error={error}");
         }
@@ -1120,6 +1248,18 @@ mod tests {
         (temp, store)
     }
     #[test]
+    fn last_played_follows_profile_lifecycle() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        assert_eq!(store.last_played("Main").unwrap(), None);
+        store.set_last_played("main", 1_766_000_000).unwrap();
+        assert_eq!(store.last_played("Main").unwrap(), Some(1_766_000_000));
+        assert!(store.set_last_played("Missing", 1).is_err());
+        store.delete("MAIN").unwrap();
+        assert!(store.last_played("Main").unwrap().is_none());
+    }
+
+    #[test]
     fn profile_notes_follow_lifecycle_and_validate_content() {
         let (_temp, store) = setup();
         store.save("Main", false).unwrap();
@@ -1251,11 +1391,72 @@ mod tests {
         store.save("Main", false).unwrap();
         store.set_active_profile("Main").unwrap();
         let profile = store.root.join("Main");
-        let staging = store.root.join(".qswitch-txn-0-0");
-        fs::rename(&profile, &staging).unwrap();
+        let transaction = session_transaction(&profile).unwrap();
+        fs::create_dir_all(transaction.join("new")).unwrap();
+        fs::rename(&profile, transaction.join("previous")).unwrap();
         assert_eq!(store.active_profile().unwrap().as_deref(), Some("Main"));
-        fs::rename(&staging, &profile).unwrap();
+        store.recover_sessions(|| Ok(())).unwrap();
         assert_eq!(store.active_profile().unwrap().as_deref(), Some("Main"));
+        assert_eq!(
+            fs::read_to_string(profile.join("nested/session")).unwrap(),
+            "fixture-a"
+        );
+        assert!(!transaction.exists());
+    }
+
+    #[test]
+    fn interrupted_active_swap_waits_for_riot_to_close() {
+        let (_temp, store) = setup();
+        let transaction = session_transaction(&store.active).unwrap();
+        fs::create_dir_all(transaction.join("new")).unwrap();
+        fs::rename(&store.active, transaction.join("previous")).unwrap();
+
+        assert!(
+            store
+                .recover_sessions(|| Err(io::Error::other("Riot is running")))
+                .is_err()
+        );
+        assert!(!store.active.exists());
+        assert!(transaction.join("previous/nested/session").is_file());
+
+        store.recover_sessions(|| Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(store.active.join("nested/session")).unwrap(),
+            "fixture-a"
+        );
+        assert!(!transaction.exists());
+        store.recover_sessions(|| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn recovery_preserves_a_recreated_target_and_keeps_a_committed_replacement() {
+        let (_temp, store) = setup();
+        let transaction = session_transaction(&store.active).unwrap();
+        fs::create_dir_all(transaction.join("new")).unwrap();
+        fs::write(transaction.join("new/session"), "copied").unwrap();
+        fs::rename(&store.active, transaction.join("previous")).unwrap();
+        fs::create_dir(&store.active).unwrap();
+        fs::write(store.active.join("session"), "recreated").unwrap();
+
+        assert!(store.recover_sessions(|| Ok(())).is_err());
+        assert_eq!(
+            fs::read_to_string(store.active.join("session")).unwrap(),
+            "recreated"
+        );
+        assert!(transaction.join("previous/nested/session").is_file());
+        assert!(transaction.join("new/session").is_file());
+
+        // Model the state after the staged copy was successfully installed.
+        fs::rename(&store.active, store.active.with_file_name("recreated")).unwrap();
+        fs::rename(transaction.join("new"), &store.active).unwrap();
+        store
+            .recover_sessions(|| panic!("The new session was already installed"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(store.active.join("session")).unwrap(),
+            "copied"
+        );
+        assert!(!transaction.exists());
     }
 
     #[test]

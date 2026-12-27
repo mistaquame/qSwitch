@@ -65,6 +65,12 @@ const VALORANT_ARGS: &[&str] = &[
 ];
 
 const RIOT_AVATAR_SESSION: &str = "/player-session-lifecycle/v1/session";
+pub(crate) fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 const RIOT_DISPLAY_NAME: &str = "/player-account/aliases/v1/display-name";
 const LEAGUE_RANKED_STATS: &str = "/lol-ranked/v1/current-ranked-stats";
 const LEAGUE_GAMEFLOW_PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
@@ -1737,14 +1743,14 @@ impl Product {
             Self::Valorant => "Valorant",
         }
     }
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::League => "league",
             Self::Tft => "tft",
             Self::Valorant => "valorant",
         }
     }
-    fn from_key(key: &str) -> Option<Self> {
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
         match key {
             "league" => Some(Self::League),
             "tft" => Some(Self::Tft),
@@ -1798,7 +1804,7 @@ pub fn single_instance() -> io::Result<Handle> {
     Ok(guard)
 }
 
-fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     let mut raw = std::ptr::null_mut();
     let result = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) };
     if result < 0 {
@@ -1828,6 +1834,17 @@ pub fn store() -> io::Result<Store> {
         store.root.display()
     );
     Ok(store)
+}
+
+pub fn recover_sessions(store: &Store) -> io::Result<()> {
+    store.recover_sessions(|| {
+        if !processes(RIOT_PROCESSES)?.is_empty() {
+            return Err(io::Error::other(
+                "Close Riot Client and any running Riot games before qSwitch restores the interrupted session.",
+            ));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(debug_assertions)]
@@ -1889,6 +1906,10 @@ fn processes(names: &[&str]) -> io::Result<Vec<(u32, String)>> {
         return Err(io::Error::from_raw_os_error(error as i32));
     }
     Ok(found)
+}
+
+pub(crate) fn game_process_running(product: Product) -> bool {
+    processes(&[product.process()]).is_ok_and(|matches| !matches.is_empty())
 }
 
 pub(crate) fn any_riot_process_running() -> bool {
@@ -2041,6 +2062,20 @@ pub enum Operation {
     Delete(String),
 }
 
+pub struct OperationProgress {
+    pub message: String,
+    pub error: bool,
+    pub game_started: bool,
+}
+
+fn game_progress(message: String, error: bool) -> OperationProgress {
+    OperationProgress {
+        message,
+        error,
+        game_started: true,
+    }
+}
+
 fn clear_active_launch(store: &Store) {
     if let Err(error) = store.clear_active_launch() {
         log::warn!("active_launch.clear.failed error={error}");
@@ -2048,6 +2083,25 @@ fn clear_active_launch(store: &Store) {
 }
 
 pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
+    detect_resume_with(store, game_process_running, current_account_name)
+}
+
+fn verified_resume_profile(store: &Store, account: io::Result<String>) -> Option<String> {
+    let account = account.ok()?;
+    let (name, tag) = account.split_once('#')?;
+    if name.is_empty() || tag.is_empty() || tag.contains('#') {
+        return None;
+    }
+    let profile = store.existing(&account).ok().flatten()?;
+    store.profile(&profile).ok()?;
+    Some(profile)
+}
+
+fn detect_resume_with(
+    store: &Store,
+    running: impl Fn(Product) -> bool,
+    account: impl Fn() -> io::Result<String>,
+) -> (Option<Operation>, Option<String>) {
     let marker = match store.active_launch() {
         Ok(marker) => marker,
         Err(error) => {
@@ -2059,11 +2113,6 @@ pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
             );
         }
     };
-    let running = |product: Product| {
-        processes(&[product.process()])
-            .map(|found| !found.is_empty())
-            .unwrap_or(false)
-    };
     if let Some((key, name)) = marker {
         let Some(product) = Product::from_key(&key) else {
             clear_active_launch(store);
@@ -2072,9 +2121,27 @@ pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
                 Some("An unfinished launch marker was invalid and was cleared.".into()),
             );
         };
-        let product_running = running(product);
-        let profile_exists = store.profile(&name).is_ok();
-        if product_running && profile_exists {
+        if !running(product) {
+            return (
+                None,
+                Some(format!(
+                    "Unfinished {} launch or backup for {name}. The launch marker was kept. Save the current login before switching if Riot is still signed in as {name}.",
+                    product.label()
+                )),
+            );
+        }
+        if let Err(error) = store.profile(&name) {
+            return (
+                None,
+                Some(format!(
+                    "Could not open the saved profile {name} to resume {}: {error} The launch marker was kept.",
+                    product.label()
+                )),
+            );
+        }
+        if verified_resume_profile(store, account())
+            .is_some_and(|profile| profile.to_uppercase() == name.to_uppercase())
+        {
             log::info!(
                 "launch.resume.detected profile={name:?} product={}",
                 product.label()
@@ -2082,29 +2149,21 @@ pub fn detect_resume(store: &Store) -> (Option<Operation>, Option<String>) {
             return (Some(Operation::Resume { name, product }), None);
         }
         clear_active_launch(store);
-        let warning = if product_running {
-            format!(
-                "{} is still running, but its saved profile is missing, so tracking could not resume.",
-                product.label()
-            )
-        } else {
-            format!(
-                "qSwitch was closed while {} ran under {name}. The game is no longer running, so that session was not backed up.",
-                product.label()
-            )
-        };
         log::warn!(
-            "launch.resume.unavailable profile={name:?} product={} running={product_running}",
+            "launch.resume.unverified profile={name:?} product={}",
             product.label()
         );
-        return (None, Some(warning));
+        return (
+            None,
+            Some(format!(
+                "Could not verify that {} is signed in as {name}. qSwitch cleared the launch marker and will skip backup.",
+                product.label()
+            )),
+        );
     }
     for product in [Product::League, Product::Tft, Product::Valorant] {
         if running(product) {
-            if let Ok(active_name) = current_account_name()
-                && let Ok(Some(profile)) = store.existing(&active_name)
-                && store.profile(&profile).is_ok()
-            {
+            if let Some(profile) = verified_resume_profile(store, account()) {
                 log::info!(
                     "launch.resume.matched_profile profile={profile:?} product={}",
                     product.label()
@@ -2289,14 +2348,11 @@ fn track_and_backup(
     {
         log::warn!("rank.metadata.unavailable game=League error={error}");
     }
-    log::info!("account.backup.begin profile={name:?}");
-    let backup = store.backup(name);
-    match &backup {
-        Ok(()) => log::info!("account.backup.complete profile={name:?}"),
-        Err(error) => log::error!("account.backup.failed profile={name:?} error={error}"),
-    }
-    clear_active_launch(store);
+    let mut backup = backup_tracked_session(store, name);
     let cleanup = close_processes();
+    if backup.is_err() && cleanup.is_ok() {
+        backup = backup_tracked_session(store, name);
+    }
     if backup.is_ok() {
         if icon.is_some() {
             update_avatar(store, name, icon, false);
@@ -2336,7 +2392,9 @@ fn track_and_backup(
         )),
         (Err(e), cleanup) => Err(io::Error::new(
             e.kind(),
-            format!("Profile {name} backup failed: {e}. Riot cleanup: {cleanup:?}"),
+            format!(
+                "Profile {name} backup failed: {e}. Riot cleanup: {cleanup:?}. Launch marker kept. Save the current login before switching if Riot is still signed in as {name}."
+            ),
         )),
         (Ok(()), Err(e)) => Err(io::Error::new(
             e.kind(),
@@ -2345,11 +2403,77 @@ fn track_and_backup(
     }
 }
 
+fn backup_tracked_session(store: &Store, name: &str) -> io::Result<()> {
+    log::info!("account.backup.begin profile={name:?}");
+    match store.backup(name) {
+        Ok(()) => {
+            log::info!("account.backup.complete profile={name:?}");
+            clear_active_launch(store);
+            Ok(())
+        }
+        Err(error) => {
+            log::error!("account.backup.failed profile={name:?} error={error}");
+            Err(error)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchActivity {
+    Closed,
+    Waiting,
+    Started,
+}
+
+fn stop_timed_out_launch(
+    close: impl FnOnce() -> io::Result<()>,
+    mut poll: impl FnMut() -> io::Result<LaunchActivity>,
+    report_cleanup_failure: impl FnOnce(&io::Error),
+) -> LaunchActivity {
+    let Err(error) = close() else {
+        return LaunchActivity::Closed;
+    };
+    report_cleanup_failure(&error);
+    loop {
+        match poll() {
+            Ok(LaunchActivity::Started) => return LaunchActivity::Started,
+            Ok(LaunchActivity::Closed) => return LaunchActivity::Closed,
+            Ok(LaunchActivity::Waiting) | Err(_) => {}
+        }
+    }
+}
+
+fn launch_activity(product: Product) -> io::Result<LaunchActivity> {
+    let running = processes(RIOT_PROCESSES)?;
+    let executable = format!("{}.exe", product.process());
+    if running
+        .iter()
+        .any(|(_, name)| name.eq_ignore_ascii_case(&executable))
+    {
+        Ok(LaunchActivity::Started)
+    } else if running.is_empty() {
+        Ok(LaunchActivity::Closed)
+    } else {
+        Ok(LaunchActivity::Waiting)
+    }
+}
+
+fn check_unfinished_launch(store: &Store) -> io::Result<()> {
+    if let Some((_, name)) = store.active_launch()?
+        && store.active.try_exists()?
+    {
+        return Err(io::Error::other(format!(
+            "The previous launch or backup for {name} is unfinished. Save the current Riot login as {name}, or confirm Prepare for new account to clear it before launching."
+        )));
+    }
+    Ok(())
+}
+
 pub fn execute(
     store: &Store,
     operation: Operation,
     stop: &AtomicBool,
-    progress: impl Fn(String, bool),
+    progress: impl Fn(OperationProgress),
     friend_icons: &mut [FriendIcon],
 ) -> io::Result<String> {
     let started = Instant::now();
@@ -2386,6 +2510,14 @@ pub fn execute(
                     "Confirm overwriting the existing profile first.",
                 ));
             }
+            let finishes_backup = store
+                .active_launch()?
+                .is_some_and(|(_, profile)| profile.to_uppercase() == name.to_uppercase());
+            if finishes_backup && current_account_name()?.to_uppercase() != name.to_uppercase() {
+                return Err(io::Error::other(format!(
+                    "Riot is no longer signed in as {name}. The previous backup is still unfinished."
+                )));
+            }
             let icon = capture_icon();
             close_processes().map_err(|e| {
                 io::Error::new(e.kind(), format!("Cannot save account {name}: {e}"))
@@ -2400,6 +2532,9 @@ pub fn execute(
                     ),
                 )
             })?;
+            if finishes_backup {
+                clear_active_launch(store);
+            }
             store.set_profile_note(&name, &note).map_err(|e| {
                 io::Error::new(
                     e.kind(),
@@ -2421,6 +2556,7 @@ pub fn execute(
             let client = client_path()?;
             close_processes()?;
             remove_tree(&store.active)?;
+            clear_active_launch(store);
             spawn_client(client, &[])?;
             Ok("Riot Client opened. Log in with Stay signed in checked, then return to qSwitch and choose I've signed in. Do not click Sign Out.".into())
         }
@@ -2451,6 +2587,7 @@ pub fn execute(
             join,
         } => {
             store.profile(&name)?;
+            check_unfinished_launch(store)?;
             if let Some(target) = &join {
                 party_join_path(&target.party_id)?;
                 if product != Product::League
@@ -2493,7 +2630,7 @@ pub fn execute(
                 product.process()
             );
             let deadline = Instant::now() + Duration::from_secs(180);
-            while processes(&[product.process()])?.is_empty() {
+            while !game_process_running(product) {
                 if stop.load(Ordering::Relaxed) {
                     log::info!("game.switch before_start=1 profile={name:?}");
                     close_processes()?;
@@ -2504,11 +2641,31 @@ pub fn execute(
                     ));
                 }
                 if Instant::now() >= deadline {
+                    if stop_timed_out_launch(
+                        close_processes,
+                        || {
+                            thread::sleep(Duration::from_millis(300));
+                            launch_activity(product)
+                        },
+                        |error| {
+                            progress(OperationProgress {
+                                message: format!(
+                                    "{} did not start within 3 minutes, and Riot could not be closed: {error} qSwitch is still watching for the game.",
+                                    product.label()
+                                ),
+                                error: true,
+                                game_started: false,
+                            })
+                        },
+                    ) == LaunchActivity::Started
+                    {
+                        break;
+                    }
                     clear_active_launch(store);
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
-                            "{} did not start within 3 minutes. Check Riot Client login and updates. No profile backup was made.",
+                            "{} did not start within 3 minutes. Riot Client was closed. Check Riot Client login and updates before retrying.",
                             product.label()
                         ),
                     ));
@@ -2516,23 +2673,33 @@ pub fn execute(
                 thread::sleep(Duration::from_millis(300));
             }
             log::info!("game.started process={}", product.process());
+            if let Err(error) = store.set_last_played(&name, unix_seconds()) {
+                log::warn!("last_played.save.failed profile={name:?} error={error}");
+            }
+            progress(game_progress(
+                format!(
+                    "{} started as {name}. Keep qSwitch open for backup.",
+                    product.label()
+                ),
+                false,
+            ));
             let mut queue_error = None;
             if let Some(target) = join {
-                progress(
+                progress(game_progress(
                     format!(
                         "League started as {name}. Waiting for the client to join {}'s lobby…",
                         target.friend
                     ),
                     false,
-                );
+                ));
                 match join_league_friend(&name, &target, stop) {
-                    Ok(message) => progress(message, false),
+                    Ok(message) => progress(game_progress(message, false)),
                     Err(_) if stop.load(Ordering::Relaxed) => {}
                     Err(error) => {
                         let message = format!(
                             "{error} League remains open and tracked; the profile will be backed up on exit."
                         );
-                        progress(message, true);
+                        progress(game_progress(message, true));
                         queue_error = Some(error.to_string());
                     }
                 }
@@ -2557,7 +2724,24 @@ pub fn execute(
             track_and_backup(store, &name, product, queue_error, stop, friend_icons)
         }
         Operation::Resume { name, product } => {
-            store.profile(&name)?;
+            if !game_process_running(product) {
+                return Err(io::Error::other(format!(
+                    "{} closed before tracking could resume. qSwitch skipped backup.",
+                    product.label()
+                )));
+            }
+            if !verified_resume_profile(store, current_account_name())
+                .is_some_and(|profile| profile.to_uppercase() == name.to_uppercase())
+            {
+                clear_active_launch(store);
+                return Err(io::Error::other(format!(
+                    "Could not verify that {} is still running as {name}. qSwitch skipped backup.",
+                    product.label()
+                )));
+            }
+            if store.active_launch()?.is_none() {
+                store.set_active_launch(&name, product.key())?;
+            }
             log::info!("game.resume profile={name:?} product={}", product.label());
             if store.appear_offline().unwrap_or(false) {
                 log::warn!(
@@ -2584,6 +2768,124 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_timeout_stops_waiting_after_successful_cleanup() {
+        assert_eq!(
+            stop_timed_out_launch(
+                || Ok(()),
+                || panic!("Riot already closed"),
+                |_| panic!("Cleanup succeeded"),
+            ),
+            LaunchActivity::Closed
+        );
+    }
+
+    #[test]
+    fn launch_timeout_watches_for_a_late_game_or_manual_close() {
+        for outcome in [LaunchActivity::Started, LaunchActivity::Closed] {
+            let mut snapshots = [
+                Err(io::Error::other("Snapshot unavailable")),
+                Ok(LaunchActivity::Waiting),
+                Ok(outcome),
+            ]
+            .into_iter();
+            let mut reported = false;
+            let result = stop_timed_out_launch(
+                || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                || {
+                    snapshots
+                        .next()
+                        .expect("waited for a settled process state")
+                },
+                |error| {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    reported = true;
+                },
+            );
+            assert!(reported);
+            assert_eq!(result, outcome);
+        }
+    }
+
+    #[test]
+    fn failed_backup_keeps_its_marker_across_restart_until_a_successful_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("Profiles"), temp.path().join("Data"));
+        let profile = store.root.join("Main#EUW");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("session"), "last saved").unwrap();
+        store.set_active_launch("Main#EUW", "league").unwrap();
+        assert!(backup_tracked_session(&store, "Main#EUW").is_err());
+        assert_eq!(
+            fs::read_to_string(profile.join("session")).unwrap(),
+            "last saved"
+        );
+
+        fs::create_dir(&store.active).unwrap();
+        fs::write(store.active.join("session"), "current").unwrap();
+        let (resume, warning) = detect_resume_with(
+            &store,
+            |_| false,
+            || panic!("A stopped game cannot verify a signed-in Riot ID"),
+        );
+        assert!(resume.is_none());
+        assert!(warning.unwrap().contains("launch marker was kept"));
+        assert_eq!(
+            store.active_launch().unwrap(),
+            Some(("league".into(), "Main#EUW".into()))
+        );
+        assert!(check_unfinished_launch(&store).is_err());
+        assert_eq!(
+            fs::read_to_string(store.active.join("session")).unwrap(),
+            "current"
+        );
+
+        backup_tracked_session(&store, "Main#EUW").unwrap();
+        assert_eq!(store.active_launch().unwrap(), None);
+        assert!(check_unfinished_launch(&store).is_ok());
+        assert_eq!(
+            fs::read_to_string(profile.join("session")).unwrap(),
+            "current"
+        );
+    }
+
+    #[test]
+    fn marked_resume_requires_a_verified_riot_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("Profiles"), temp.path().join("Data"));
+        fs::create_dir_all(store.root.join("Main#EUW")).unwrap();
+        fs::create_dir_all(store.root.join("Main#Other")).unwrap();
+        fs::create_dir_all(store.root.join("Main")).unwrap();
+        let league_running = |product| product == Product::League;
+        store.set_active_launch("Main#EUW", "league").unwrap();
+
+        let (resume, warning) =
+            detect_resume_with(&store, league_running, || Ok("main#euw".into()));
+        assert!(matches!(
+            resume,
+            Some(Operation::Resume { name, product: Product::League }) if name == "Main#EUW"
+        ));
+        assert!(warning.is_none());
+        assert!(store.active_launch().unwrap().is_some());
+
+        for account in [Some("Main#Other"), Some("Main"), None] {
+            store.set_active_launch("Main#EUW", "league").unwrap();
+            let (resume, warning) = detect_resume_with(&store, league_running, || {
+                account
+                    .map(str::to_owned)
+                    .ok_or_else(|| io::Error::other("Riot API unavailable"))
+            });
+            assert!(resume.is_none());
+            assert!(warning.unwrap().contains("skip backup"));
+            assert!(store.active_launch().unwrap().is_none());
+        }
+        assert!(
+            detect_resume_with(&store, league_running, || Ok("Main".into()))
+                .0
+                .is_none()
+        );
+    }
 
     #[test]
     fn friend_icon_capture_never_fetches_when_nothing_is_missing() {

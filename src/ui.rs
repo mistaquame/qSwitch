@@ -1542,6 +1542,9 @@ pub struct Switcher {
     busy: bool,
     close_warning: bool,
     active_launch: Option<(String, Product)>,
+    launching: bool,
+    last_played: HashMap<String, u64>,
+    initial_shortcut: Option<(String, Product)>,
     launch_stop: Option<Arc<AtomicBool>>,
     next_launch: Option<Operation>,
     dark_mode: Option<bool>,
@@ -1551,13 +1554,140 @@ pub struct Switcher {
 }
 
 impl Switcher {
-    fn theme(&self, window: &Window) -> Theme {
-        self.dark_mode
-            .map(Theme::from_appearance)
-            .unwrap_or_else(|| Theme::from_window(window))
+    fn poll_shortcuts(&self, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |entity, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if entity
+                    .update_in(cx, |view, window, cx| {
+                        if let Some(request) = crate::desktop::take_shortcut() {
+                            crate::desktop::restore(window);
+                            view.launch_shortcut(
+                                &request.name,
+                                request.product,
+                                request.from_tray,
+                                cx,
+                            );
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn launch_shortcut(
+        &mut self,
+        name: &str,
+        product: Product,
+        from_tray: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let switch = self
+            .active_launch
+            .as_ref()
+            .filter(|current| {
+                from_tray
+                    && !self.launching
+                    && self.next_launch.is_none()
+                    && !crate::desktop::same_launch(current, name, product)
+            })
+            .map(|(_, game)| *game);
+        if self.updating
+            || self.store.is_none()
+            || !self.launch_dialogs_closed()
+            || (!self.update_actions_enabled() && switch.is_none())
+        {
+            self.status =
+                "Finish the current activity before launching from the tray or a desktop shortcut."
+                    .into();
+            self.error = true;
+        } else if let Some(name) = self
+            .profiles
+            .iter()
+            .find(|saved| saved.eq_ignore_ascii_case(name))
+            .cloned()
+        {
+            let operation = Operation::Launch {
+                name: name.clone(),
+                product,
+                queue: None,
+                roles: LeagueRoles::default(),
+                start_queue: false,
+                join: None,
+            };
+            if let Some(game) = switch {
+                if let Some(stop) = &self.launch_stop {
+                    self.next_launch = Some(operation);
+                    stop.store(true, Ordering::Relaxed);
+                    self.error = false;
+                    self.status = format!(
+                        "Closing {} and Riot Client to launch {} as {name}…",
+                        game.label(),
+                        product.label()
+                    );
+                }
+            } else {
+                self.run(Some(operation), cx);
+            }
+        } else {
+            self.status = "The saved account for this launch is missing.".into();
+            self.error = true;
+        }
+        cx.notify();
+    }
+
+    fn create_shortcut(&mut self, name: String, product: Product, cx: &mut Context<Self>) {
+        if !self.update_actions_enabled() {
+            return;
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::desktop::create_shortcut(&name, product) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                if !view.busy {
+                    (view.status, view.error) = match result {
+                        Ok(_) => (
+                            format!("Created a {} shortcut on your desktop.", product.label()),
+                            false,
+                        ),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (
+                            "A shortcut with this name already exists on your desktop.".into(),
+                            true,
+                        ),
+                        Err(error) => (
+                            format!("Could not create the desktop shortcut. {error}"),
+                            true,
+                        ),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn theme(&self, window: &Window) -> Theme {
+        let theme = self
+            .dark_mode
+            .map(Theme::from_appearance)
+            .unwrap_or_else(|| Theme::from_window(window));
+        crate::desktop::set_theme(theme.dark);
+        theme
+    }
+
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_shortcut: Option<(String, Product)>,
+    ) -> Self {
         let focus = cx.focus_handle();
         let dialog_cancel_focus = cx.focus_handle();
         let dialog_primary_focus = cx.focus_handle();
@@ -1656,6 +1786,9 @@ impl Switcher {
             busy: false,
             close_warning: false,
             active_launch: None,
+            launching: false,
+            last_played: HashMap::new(),
+            initial_shortcut,
             launch_stop: None,
             next_launch: None,
             dark_mode: None,
@@ -1671,6 +1804,8 @@ impl Switcher {
         .detach();
         cx.observe(&view.friend_filter, |_, _, cx| cx.notify())
             .detach();
+        crate::desktop::attach(window);
+        view.poll_shortcuts(window, cx);
         view.run(None, cx);
         view.check_for_update(cx);
         let entity = cx.weak_entity();
@@ -1994,9 +2129,11 @@ impl Switcher {
     }
 
     fn update_actions_enabled(&self) -> bool {
-        !self.busy
-            && self.active_launch.is_none()
-            && self.pending.is_none()
+        !self.busy && self.active_launch.is_none() && self.launch_dialogs_closed()
+    }
+
+    fn launch_dialogs_closed(&self) -> bool {
+        self.pending.is_none()
             && self.note_edit.is_none()
             && self.queue_prompt.is_none()
             && !self.favourites_open
@@ -2056,7 +2193,7 @@ impl Switcher {
     ) {
         log::debug!("ui.window.control action={control:?}");
         match control {
-            WindowControl::Minimize => window.minimize_window(),
+            WindowControl::Minimize => crate::desktop::minimize(window),
             WindowControl::Maximize => {
                 if window.is_maximized() {
                     restore_window(window);
@@ -2298,6 +2435,7 @@ impl Switcher {
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         };
+        self.launching = matches!(&operation, Some(Operation::Launch { .. }));
         let completed_operation = operation.clone();
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(Operation::Launch { name, product, .. } | Operation::Resume { name, product }) =
@@ -2309,8 +2447,13 @@ impl Switcher {
             self.active_launch = None;
             self.launch_stop = None;
         }
+        crate::desktop::set_minimize_to_tray(self.active_launch.is_some());
+        crate::desktop::set_tracked_game(self.active_launch.clone());
+        if matches!(&operation, Some(Operation::Resume { .. })) {
+            crate::desktop::hide_to_tray();
+        }
         let detect_resume = operation.is_none();
-        let (progress_tx, progress_rx) = std::sync::mpsc::channel::<(String, bool)>();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel::<riot::OperationProgress>();
         let progress_stop = stop.clone();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |entity, cx| {
@@ -2328,7 +2471,7 @@ impl Switcher {
                         }
                     }
                 }
-                if let Some((message, error)) = update
+                if let Some(progress) = update
                     && entity
                         .update(cx, |view, cx| {
                             if view
@@ -2336,8 +2479,18 @@ impl Switcher {
                                 .as_ref()
                                 .is_some_and(|stop| Arc::ptr_eq(stop, &progress_stop))
                             {
-                                view.status = message;
-                                view.error = error;
+                                if view.launching
+                                    && progress.game_started
+                                    && let Some((name, _)) = &view.active_launch
+                                {
+                                    view.last_played.insert(name.clone(), riot::unix_seconds());
+                                    crate::desktop::hide_to_tray();
+                                }
+                                if progress.game_started {
+                                    view.launching = false;
+                                }
+                                view.status = progress.message;
+                                view.error = progress.error;
                                 cx.notify();
                             }
                         })
@@ -2353,21 +2506,23 @@ impl Switcher {
         .detach();
         // All process polling and filesystem work stays on the background executor.
         let task = cx.background_executor().spawn(async move {
-            let result = operation
-                .map(|op| {
-                    riot::execute(
-                        &store,
-                        op,
-                        &stop,
-                        |message, error| {
-                            let _ = progress_tx.send((message, error));
-                        },
-                        &mut friend_icons,
-                    )
-                })
-                .transpose();
+            let result = riot::recover_sessions(&store).and_then(|()| {
+                operation
+                    .map(|op| {
+                        riot::execute(
+                            &store,
+                            op,
+                            &stop,
+                            |progress| {
+                                let _ = progress_tx.send(progress);
+                            },
+                            &mut friend_icons,
+                        )
+                    })
+                    .transpose()
+            });
             drop(progress_tx);
-            let resume = if detect_resume {
+            let resume = if detect_resume && result.is_ok() {
                 riot::detect_resume(&store)
             } else {
                 (None, None)
@@ -2402,6 +2557,7 @@ impl Switcher {
             let mut levels = HashMap::new();
             let mut ranks = HashMap::new();
             let mut notes = HashMap::new();
+            let mut last_played = HashMap::new();
             if let Ok(names) = &list {
                 for name in names {
                     match store.avatar_path(name) {
@@ -2431,6 +2587,9 @@ impl Switcher {
                             log::warn!("rank.cached.unavailable profile={name:?} error={error}")
                         }
                     }
+                    if let Ok(Some(timestamp)) = store.last_played(name) {
+                        last_played.insert(name.clone(), timestamp);
+                    }
                     match store.profile_note(name) {
                         Ok(Some(note)) => {
                             notes.insert(name.clone(), note);
@@ -2450,6 +2609,7 @@ impl Switcher {
                 levels,
                 ranks,
                 notes,
+                last_played,
                 resume,
                 friend_icons,
                 (cached_friend_icons, cached_friend_images),
@@ -2464,6 +2624,7 @@ impl Switcher {
                 levels,
                 ranks,
                 notes,
+                last_played,
                 (resume, warning),
                 friend_icons,
                 (cached_friend_icons, cached_friend_images),
@@ -2504,11 +2665,16 @@ impl Switcher {
                     view.active_launch = None;
                     view.launch_stop = None;
                     view.queue_prompt = None;
+                    crate::desktop::set_minimize_to_tray(false);
+                    crate::desktop::set_tracked_game(None);
                 }
                 view.avatars = avatars;
                 view.levels = levels;
                 view.ranks = ranks;
                 view.notes = notes;
+                view.last_played = last_played;
+                view.launching = false;
+                let initial_shortcut = view.initial_shortcut.take();
                 if succeeded && matches!(&completed_operation, Some(Operation::Save { .. })) {
                     view.resolved_name = None;
                 }
@@ -2529,7 +2695,10 @@ impl Switcher {
                     }
                 }
                 match list {
-                    Ok(profiles) => view.profiles = profiles,
+                    Ok(profiles) => {
+                        crate::desktop::set_accounts(profiles.clone());
+                        view.profiles = profiles;
+                    }
                     Err(error) => {
                         log::error!("ui.profiles.list.failed error={error}");
                         view.error = true;
@@ -2547,6 +2716,13 @@ impl Switcher {
                         view.run(Some(next), cx);
                     } else if let Some(operation) = resume {
                         view.run(Some(operation), cx);
+                        if initial_shortcut.is_some() {
+                            view.status.push_str(
+                                " Close the running game before using a desktop shortcut.",
+                            );
+                        }
+                    } else if let Some((name, product)) = initial_shortcut {
+                        view.launch_shortcut(&name, product, false, cx);
                     } else {
                         view.sync_chat(cx);
                     }
@@ -3295,6 +3471,16 @@ impl Switcher {
         );
         let key_action = action.clone();
         let icon_only = label.is_empty();
+        let shortcut = match &action {
+            UiAction::Launch(name, product) => Some((name.clone(), *product)),
+            _ => None,
+        };
+        let launching = self.launching
+            && shortcut.as_ref().is_some_and(|(name, product)| {
+                self.active_launch.as_ref().is_some_and(|(active, game)| {
+                    active.eq_ignore_ascii_case(name) && game == product
+                })
+            });
         let accessible_label = match &action {
             UiAction::Launch(name, product) => format!("Launch {} as {name}", product.label()),
             UiAction::ChangeAccount(name, product) => {
@@ -3328,7 +3514,25 @@ impl Switcher {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_size(px(11.))
             .whitespace_nowrap()
-            .opacity(if enabled { 1. } else { 0.42 });
+            .opacity(if enabled || launching { 1. } else { 0.42 });
+        let button = button.when(launching, |button| {
+            let line = div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(2.))
+                .bg(fg);
+            button.relative().aria_description("Launching game").child(
+                line.with_animation(
+                    "launch-progress",
+                    Animation::new(Duration::from_millis(1000))
+                        .repeat()
+                        .with_max_fps(30.),
+                    |line, time| line.opacity(0.35 + 0.65 * (time * std::f32::consts::PI).sin()),
+                ),
+            )
+        });
         let button = if let Some(icon_kind) = icon_kind {
             button.child(icon(icon_kind, 16.))
         } else {
@@ -3349,6 +3553,17 @@ impl Switcher {
             };
             button
                 .cursor_pointer()
+                .when_some(shortcut, |button, (name, product)| {
+                    button
+                        .aria_description("Right-click to create a desktop shortcut.")
+                        .on_mouse_up(
+                            MouseButton::Right,
+                            cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                view.create_shortcut(name.clone(), product, cx);
+                            }),
+                        )
+                })
                 .hover(move |s| {
                     let s = s
                         .bg(hover_fill)
@@ -3561,6 +3776,16 @@ impl Switcher {
             }
             None => name_column,
         };
+        let name_column = name_column.when_some(self.last_played.get(name), |column, timestamp| {
+            let elapsed = riot::unix_seconds().saturating_sub(*timestamp);
+            let label = match elapsed {
+                0..=59 => "JUST NOW".to_owned(),
+                60..=3599 => format!("{} MIN AGO", elapsed / 60),
+                3600..=86399 => format!("{} HR AGO", elapsed / 3600),
+                _ => format!("{} D AGO", elapsed / 86400),
+            };
+            column.child(hud_label(format!("LAST PLAYED · {label}"), t.muted()))
+        });
         div()
             .id(("profile", index))
             .when(available, |row| {
@@ -3813,17 +4038,26 @@ impl Switcher {
                     .child("No favourites yet. Add the friends you look for most."),
             );
         }
-        for (index, favourite) in self.favourites.iter().enumerate() {
+        let mut favourites: Vec<_> = self
+            .favourites
+            .iter()
+            .enumerate()
+            .map(|(index, favourite)| {
+                let presence = favourite_presence_or_retained(
+                    favourite,
+                    self.active_profile.as_deref(),
+                    self.chat_profile.as_deref(),
+                    &self.roster,
+                    self.retained_roster
+                        .as_ref()
+                        .map(|(profile, roster)| (profile.as_str(), roster)),
+                );
+                (index, favourite, presence)
+            })
+            .collect();
+        favourites.sort_by_key(|(_, _, presence)| *presence != Some(true));
+        for (index, favourite, presence) in favourites {
             let name = &favourite.name;
-            let presence = favourite_presence_or_retained(
-                favourite,
-                self.active_profile.as_deref(),
-                self.chat_profile.as_deref(),
-                &self.roster,
-                self.retained_roster
-                    .as_ref()
-                    .map(|(profile, roster)| (profile.as_str(), roster)),
-            );
             let presence_label = match presence {
                 Some(true) => "Online",
                 Some(false) => "Offline",
@@ -5270,7 +5504,7 @@ impl Render for Switcher {
     }
 }
 
-pub fn open(cx: &mut App, updated_from: Option<u32>) {
+pub fn open(cx: &mut App, updated_from: Option<u32>, shortcut: Option<(String, Product)>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
@@ -5325,7 +5559,7 @@ pub fn open(cx: &mut App, updated_from: Option<u32>) {
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Switcher::new(window, cx)),
+        move |window, cx| cx.new(|cx| Switcher::new(window, cx, shortcut)),
     );
     cx.spawn(async move |cx| match opening.await {
         Ok(_) => {
