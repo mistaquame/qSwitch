@@ -43,7 +43,7 @@ Rules:
 - Focus: `2px solid accent-ink` ring drawn as a spread shadow with zero blur (never remove focus rings; it must not shift layout).
 - Hover inversion: background becomes `invert-bg`, text/icon becomes `invert-fg`.
 - Status bar / chrome stay opaque `bg` with `1px line` rules; no blur or translucency is required.
-- Dark mode defaults to the OS theme via `Theme::from_window` in `src/ui.rs`; the titlebar sun/moon button toggles light/dark for the current session.
+- qSwitch uses the OS theme until the titlebar sun/moon button is used. It saves the selected light or dark theme and restores it at startup.
 
 ### Accent hues (per-profile / per-app)
 
@@ -125,7 +125,7 @@ Scale observed on the site:
 ### Profile/list items (qSwitch adaptation)
 - Frame the list inside the bordered `1280px` rail; each profile is a full-width row divided by a `1px line`, background `bg`.
 - Row content: `24px` `--app` index chip, `52px` square avatar (cached League icon, or a `--app` placeholder with the index number), then the profile name in `26px` Archivo semibold with a `LEAGUE LVL 472` HUD label in `muted` beneath it when the profile has a recorded League level (no metadata line when the profile has never started League), and a right-aligned action cluster: `LEAGUE`, `VALORANT`, `TFT`, `DELETE` (danger outline). Each launch/delete button has a `play`/`trash` stroke icon and an accessible label naming the profile.
-- Hover: row background switches to `bg-sunken`, the top edge reveals a `2px` `--app` rule, and the profile name picks up `--app-ink`. No lift or scale.
+- The active profile keeps its `--app` background tint and `2px` top rule, including on hover. Hover uses `bg-sunken` for inactive rows and `--app-ink` for the profile name.
 - Header area: `38px` Archivo semibold "Profiles. One *switch*." with "switch" in `46px` Instrument Serif italic, an Inter `16px` lead in `muted`, then primary **ADD ACCOUNT** (`plus` icon). The saved count also appears in the eyebrow bar and title strip.
 - Empty state: centered `bg-raised` bordered box (`max-width 520px`, `32px` padding), eyebrow `00 / ACCOUNTS`, heading "No accounts saved." in Archivo `30px`, one Inter `15px` sentence in `muted`, and a primary **ADD ACCOUNT** button.
 

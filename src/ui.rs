@@ -1720,6 +1720,19 @@ impl Switcher {
             Ok(store) => (Some(store), "Loading profiles…".into(), false),
             Err(error) => (None, error.to_string(), true),
         };
+        let dark_mode = match store.as_ref().map(Store::dark_mode) {
+            Some(Ok(dark_mode)) => dark_mode,
+            Some(Err(error)) => {
+                log::warn!("theme.setting.invalid error={error}");
+                None
+            }
+            None => None,
+        };
+        for field in [&input, &friend_filter] {
+            field.update(cx, |input, _| {
+                input.theme = dark_mode.map(Theme::from_appearance);
+            });
+        }
         let appear_offline = match store.as_ref().map(Store::appear_offline) {
             Some(Ok(enabled)) => enabled,
             Some(Err(error)) => {
@@ -1791,7 +1804,7 @@ impl Switcher {
             initial_shortcut,
             launch_stop: None,
             next_launch: None,
-            dark_mode: None,
+            dark_mode,
             appear_offline,
             status,
             error,
@@ -3361,11 +3374,23 @@ impl Switcher {
             }
             UiAction::ToggleTheme => {
                 let dark = !self.theme(window).dark;
+                let save = self
+                    .store
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("Profile storage is unavailable."))
+                    .and_then(|store| store.set_dark_mode(dark));
+                if let Err(error) = save {
+                    log::warn!("theme.save.failed error={error}");
+                    self.error = true;
+                    self.status = format!("Could not save theme: {error}");
+                }
                 self.dark_mode = Some(dark);
                 log::info!("ui.theme.toggle dark={dark}");
-                self.input.update(cx, |input, _| {
-                    input.theme = Some(Theme::from_appearance(dark))
-                });
+                for field in [&self.input, &self.friend_filter] {
+                    field.update(cx, |input, _| {
+                        input.theme = Some(Theme::from_appearance(dark));
+                    });
+                }
             }
             UiAction::ToggleAppearOffline
                 if self.add_step == AddAccountStep::Closed && self.note_edit.is_none() =>
@@ -3809,7 +3834,7 @@ impl Switcher {
             .when(selected, |row| {
                 row.bg(rgb(hue.fill).opacity(if t.dark { 0.16 } else { 0.10 }))
             })
-            .hover(move |s| s.bg(rgb(t.bg_sunken)))
+            .when(!selected, |row| row.hover(move |s| s.bg(rgb(t.bg_sunken))))
             .when(available, |row| {
                 let target = name.to_owned();
                 row.cursor_pointer()
@@ -3817,17 +3842,17 @@ impl Switcher {
                         view.select_profile(&target, cx);
                     }))
             })
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.))
-                    .bg(rgb(hue.fill))
-                    .opacity(if selected { 1. } else { 0. })
-                    .group_hover(group.clone(), |s| s.opacity(1.)),
-            )
+            .when(selected, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(rgb(hue.fill)),
+                )
+            })
             .child(
                 div()
                     .id(("profile-handle", index))

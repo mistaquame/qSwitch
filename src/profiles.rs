@@ -895,6 +895,36 @@ impl Store {
         )
     }
 
+    fn theme_path(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .root
+            .parent()
+            .ok_or_else(|| invalid("Profile storage has no parent."))?
+            .join("theme.txt"))
+    }
+
+    pub fn dark_mode(&self) -> io::Result<Option<bool>> {
+        let path = self.theme_path()?;
+        let meta = match metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !meta.is_file() || meta.len() > 8 {
+            return Err(invalid("Invalid theme setting."));
+        }
+        match fs::read_to_string(path)?.trim() {
+            "light" => Ok(Some(false)),
+            "dark" => Ok(Some(true)),
+            _ => Err(invalid("Invalid theme setting.")),
+        }
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) -> io::Result<()> {
+        let theme = if dark { "dark" } else { "light" };
+        write_atomic(&self.theme_path()?, theme.as_bytes())
+    }
+
     fn active_launch_path(&self) -> io::Result<PathBuf> {
         Ok(self
             .root
@@ -1315,6 +1345,18 @@ mod tests {
         assert!(!store.appear_offline().unwrap());
         fs::write(store.appear_offline_path().unwrap(), "maybe").unwrap();
         assert!(store.appear_offline().is_err());
+    }
+
+    #[test]
+    fn theme_setting_defaults_to_system_and_round_trips() {
+        let (_temp, store) = setup();
+        assert_eq!(store.dark_mode().unwrap(), None);
+        store.set_dark_mode(true).unwrap();
+        assert_eq!(store.dark_mode().unwrap(), Some(true));
+        store.set_dark_mode(false).unwrap();
+        assert_eq!(store.dark_mode().unwrap(), Some(false));
+        fs::write(store.theme_path().unwrap(), "invalid").unwrap();
+        assert!(store.dark_mode().is_err());
     }
 
     #[test]

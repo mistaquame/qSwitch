@@ -34,6 +34,7 @@ Resolve Windows known folders; paths below describe locations, not baked environ
 | Beside `Profiles\`: `active-profile.txt`, `profile-order.txt` | UI-selected profile; badge-drag order/renumbering |
 | `favourites.txt` | Global `friend<TAB>source-profile` lines; accept legacy source-less names |
 | `appear-offline.txt`, `active-launch.txt` | `on`/`off`; tracked product key + profile name only |
+| `theme.txt` | Saved `light` or `dark` choice. Use the OS theme when absent. |
 | `Avatars\`, `Levels\`, `Notes\` | Image/numeric/rank/note metadata only, outside session folders; `Avatars/friends.txt` maps source + friend names to icon IDs, shared PNGs live in `Avatars/images/` |
 | `Deceive\localhostCert.pfx` | Cached proxy certificate |
 
@@ -102,7 +103,7 @@ Require `deceive-localhost.molenzwiebel.xyz` ? `127.0.0.1`; cache the public cer
 
 - Small chrome captions use dry humour: title count `03 ALTER EGOS` / `NO ALTER EGOS`, profile caption `SAME PLAYER` plus version. Pop-up header captions read `CHANGE PENDING`; the favourites picker retains its active-account header. Main copy, action labels, errors and session-safety instructions stay factual.
 
-- Profile buttons: League/TFT/Valorant, square note before League, delete. Row click selects UI-active account (not a session swap); keep its `APP_HUES` tint/top rule visible. Badge drag reorders/renumbers persistently. Hues use a positional six-colour cycle and change on reorder.
+- Profile buttons: League/TFT/Valorant, square note before League, delete. Row click selects the UI-active account. Reserve the `APP_HUES` row tint and top rule for that account, including on hover. Badge drag reorders/renumbers persistently. Hues use a positional six-colour cycle and change on reorder.
 - Favourites show 32px square summoner icons from roster/League presence; public images load off-thread and are cached persistently with source-account/name mappings under `Avatars`. Restore cached mappings and bounded PNGs off-thread during startup before enabling launches. Cache writes merge atomically across download workers. Missing/ambiguous icons use an initial placeholder; no extra account connections or saved-session writes.
 - For a tracked League launch/resume, capture `/lol-chat/v1/friends` icon IDs only when favourites from that source account lack loaded icons, including offline friends. Retry at most every 5 seconds until IDs resolve; no friend-icon requests when none are missing. Apply after tracking via the existing background image loader; no status updates or extra chat connections.
 - Favourite rows show subtle green (online) / red (offline) backgrounds instead of dots; unavailable stays neutral grey. Only ready, unambiguous presence from the selected source account is current; legacy source-less favourites use the selection. Non-active accounts remain neutral. Picker dots stay unchanged. When a tracked launch of the same active account interrupts chat, keep the last ready favourite statuses until the new roster is ready or fails; switching account does not carry them over.
