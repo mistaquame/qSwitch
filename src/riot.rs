@@ -2523,6 +2523,9 @@ pub fn execute(
                 io::Error::new(e.kind(), format!("Cannot save account {name}: {e}"))
             })?;
             store.save(&name, overwrite).map_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidInput {
+                    return e;
+                }
                 io::Error::new(
                     e.kind(),
                     format!(
@@ -2558,7 +2561,7 @@ pub fn execute(
             remove_tree(&store.active)?;
             clear_active_launch(store);
             spawn_client(client, &[])?;
-            Ok("Riot Client opened. Log in with Stay signed in checked, then return to qSwitch and choose I've signed in. Do not click Sign Out.".into())
+            Ok("Riot Client opened. Tick Stay signed in before you log in, then return to qSwitch and choose I've signed in. Do not click Sign Out.".into())
         }
         Operation::SetNote { name, note } => {
             store.set_profile_note(&name, &note).map_err(|e| {

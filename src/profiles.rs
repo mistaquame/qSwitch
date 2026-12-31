@@ -298,7 +298,24 @@ fn recover_session(
     remove_tree(transaction)
 }
 
-fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
+pub fn require_saved_login(session: &Path) -> io::Result<()> {
+    match crate::chat::has_saved_login(session) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(invalid(
+            "No saved login found. Tick Stay signed in when signing in to Riot Client, then try again.",
+        )),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("Could not read the saved Riot login. {error}"),
+        )),
+    }
+}
+
+fn replace_tree(
+    source: &Path,
+    target: &Path,
+    validate: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     log::debug!(
         "session.validate source={} target={}",
         source.display(),
@@ -343,6 +360,10 @@ fn replace_tree(source: &Path, target: &Path) -> io::Result<()> {
             error.kind(),
             format!("Session copy failed: {error}; staging cleanup: {cleanup:?}"),
         ));
+    }
+    if let Err(error) = validate(&staging) {
+        remove_tree(&transaction)?;
+        return Err(error);
     }
     log::debug!("session.copy.complete target={}", target.display());
     let had_previous = target.try_exists()?;
@@ -1001,7 +1022,11 @@ impl Store {
             ));
         }
         let overwritten = existing.clone();
-        replace_tree(&self.active, &self.root.join(existing.unwrap_or(name)))?;
+        replace_tree(
+            &self.active,
+            &self.root.join(existing.unwrap_or(name)),
+            require_saved_login,
+        )?;
         if let Some(canonical) = overwritten
             && let Err(error) = self.clear_levels(&canonical)
         {
@@ -1010,10 +1035,10 @@ impl Store {
         Ok(())
     }
     pub fn swap_in(&self, name: &str) -> io::Result<()> {
-        replace_tree(&self.profile(name)?, &self.active)
+        replace_tree(&self.profile(name)?, &self.active, |_| Ok(()))
     }
     pub fn backup(&self, name: &str) -> io::Result<()> {
-        replace_tree(&self.active, &self.profile(name)?)
+        replace_tree(&self.active, &self.profile(name)?, |_| Ok(()))
     }
     fn last_played_path(&self, name: &str) -> io::Result<PathBuf> {
         Ok(self
@@ -1188,7 +1213,8 @@ mod tests {
             "29.png"
         );
         store.swap_in("Main").unwrap();
-        assert_eq!(fs::read_dir(&store.active).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&store.active).unwrap().count(), 2);
+        assert!(crate::chat::has_saved_login(&store.active).unwrap());
         assert!(!store.active.join("Main.icon").exists());
         store.clear_avatar("Main").unwrap();
         assert!(store.avatar_path("Main").unwrap().is_none());
@@ -1275,8 +1301,55 @@ mod tests {
         let store = Store::new(temp.path().join("Profiles"), temp.path().join("Data"));
         fs::create_dir_all(store.active.join("nested")).unwrap();
         fs::write(store.active.join("nested/session"), "fixture-a").unwrap();
+        fs::write(
+            store.active.join("RiotGamesPrivateSettings.yaml"),
+            "psl:\n  authorization:\n    riot-client:\n      refresh_token: fixture-login\n",
+        )
+        .unwrap();
         (temp, store)
     }
+
+    #[test]
+    fn missing_login_blocks_save_and_preserves_previous_profile() {
+        let (_temp, store) = setup();
+        store.save("Main", false).unwrap();
+        let original = store.profile("Main").unwrap();
+        assert!(crate::chat::has_saved_login(&original).unwrap());
+        require_saved_login(&store.active).unwrap();
+        let settings = store.active.join("RiotGamesPrivateSettings.yaml");
+        fs::remove_file(&settings).unwrap();
+        assert!(
+            require_saved_login(&store.active)
+                .unwrap_err()
+                .to_string()
+                .contains("Tick Stay signed in")
+        );
+        assert!(
+            store
+                .save("New", false)
+                .unwrap_err()
+                .to_string()
+                .contains("Stay signed in")
+        );
+        assert!(!store.root.join("New").exists());
+        for value in ["''", "null", "[]", "  ", "# absent"] {
+            fs::write(
+                &settings,
+                format!("psl:\n  authorization:\n    riot-client:\n      refresh_token: {value}\n"),
+            )
+            .unwrap();
+            assert!(store.save("main", true).is_err());
+            assert!(crate::chat::has_saved_login(&original).unwrap());
+        }
+        fs::write(&settings, [0xff]).unwrap();
+        assert_eq!(
+            require_saved_login(&store.active).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.save("Main", true).is_err());
+        assert!(crate::chat::has_saved_login(&original).unwrap());
+    }
+
     #[test]
     fn last_played_follows_profile_lifecycle() {
         let (_temp, store) = setup();
@@ -1573,7 +1646,7 @@ mod tests {
     #[test]
     fn overlapping_roots_are_refused() {
         let (_temp, store) = setup();
-        assert!(replace_tree(&store.active, &store.active.join("child")).is_err());
+        assert!(replace_tree(&store.active, &store.active.join("child"), |_| Ok(())).is_err());
         assert!(store.active.join("nested/session").exists());
     }
 

@@ -270,6 +270,15 @@ fn expect(stream: &mut impl Read, halt: &Arc<AtomicBool>, needle: &str) -> io::R
     }
 }
 
+pub fn has_saved_login(profile: &Path) -> io::Result<bool> {
+    let path = profile.join(SETTINGS_FILE);
+    match crate::profiles::retry(|| std::fs::read_to_string(&path)) {
+        Ok(text) => Ok(setting_value(&text, "refresh_token").is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn mint(settings: &Path) -> io::Result<Credentials> {
     let text = std::fs::read_to_string(settings).map_err(|error| {
         io::Error::new(
@@ -488,11 +497,14 @@ fn setting_value(text: &str, key: &str) -> Option<String> {
             && let Some(value) = rest.strip_prefix(':')
         {
             let value = value.trim();
-            if value.is_empty() || value.starts_with('[') {
+            if value.starts_with(['[', '{', '#'])
+                || value.eq_ignore_ascii_case("null")
+                || value == "~"
+            {
                 return None;
             }
             let value = value.trim_matches(|c| c == '\'' || c == '"');
-            if value.is_empty() {
+            if value.trim().is_empty() {
                 return None;
             }
             return Some(value.to_owned());

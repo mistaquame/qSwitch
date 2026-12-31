@@ -1029,14 +1029,6 @@ fn font_body() -> &'static str {
     }
 }
 
-fn font_editorial() -> &'static str {
-    if FONTS_LOADED.load(Ordering::Relaxed) {
-        "Instrument Serif"
-    } else {
-        "Georgia"
-    }
-}
-
 fn font_mono() -> &'static str {
     if FONTS_LOADED.load(Ordering::Relaxed) {
         "Geist Mono"
@@ -1083,6 +1075,21 @@ fn presence_dot(online: Option<bool>, t: Theme) -> gpui::Div {
         None => t.line_strong(),
     };
     div().size(px(8.)).flex_shrink_0().rounded_full().bg(color)
+}
+
+fn login_reminder(text: String, t: Theme) -> gpui::StyledText {
+    let reminder = "Tick Stay signed in";
+    let highlight = text.find(reminder).map(|start| {
+        (
+            start..start + reminder.len(),
+            gpui::HighlightStyle {
+                color: Some(rgb(t.danger).into()),
+                font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )
+    });
+    gpui::StyledText::new(text).with_highlights(highlight)
 }
 
 fn hud_label(text: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
@@ -1543,6 +1550,7 @@ pub struct Switcher {
     close_warning: bool,
     active_launch: Option<(String, Product)>,
     launching: bool,
+    login_warnings: HashMap<String, &'static str>,
     last_played: HashMap<String, u64>,
     initial_shortcut: Option<(String, Product)>,
     launch_stop: Option<Arc<AtomicBool>>,
@@ -1800,6 +1808,7 @@ impl Switcher {
             close_warning: false,
             active_launch: None,
             launching: false,
+            login_warnings: HashMap::new(),
             last_played: HashMap::new(),
             initial_shortcut,
             launch_stop: None,
@@ -2063,7 +2072,7 @@ impl Switcher {
 
     fn friend_status(&self) -> String {
         if self.active_profile.is_none() {
-            return "Select a profile first; friends come from the active account.".into();
+            return "Select a profile to see its friends.".into();
         }
         if self.chat.is_none() {
             return "Friends are unavailable while a Riot game or client is running.".into();
@@ -2071,7 +2080,7 @@ impl Switcher {
         match self.roster.status {
             Some(chat::Status::Connecting) => "Connecting to Riot chat…".into(),
             Some(chat::Status::Failed) => {
-                "Friends unavailable. The saved login may have expired; sign in through Riot Client again.".into()
+                "Friends unavailable. If the saved login expired, sign in through Riot Client again.".into()
             }
             _ => {
                 let online = self
@@ -2570,9 +2579,22 @@ impl Switcher {
             let mut levels = HashMap::new();
             let mut ranks = HashMap::new();
             let mut notes = HashMap::new();
+            let mut login_warnings = HashMap::new();
             let mut last_played = HashMap::new();
             if let Ok(names) = &list {
                 for name in names {
+                    match chat::has_saved_login(&store.root.join(name)) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            login_warnings.insert(
+                                name.clone(),
+                                "No saved login. Tick Stay signed in and add again.",
+                            );
+                        }
+                        Err(_) => {
+                            login_warnings.insert(name.clone(), "Could not read saved login.");
+                        }
+                    }
                     match store.avatar_path(name) {
                         Ok(Some(path)) => {
                             avatars.insert(name.clone(), Arc::<Path>::from(path));
@@ -2622,6 +2644,7 @@ impl Switcher {
                 levels,
                 ranks,
                 notes,
+                login_warnings,
                 last_played,
                 resume,
                 friend_icons,
@@ -2637,6 +2660,7 @@ impl Switcher {
                 levels,
                 ranks,
                 notes,
+                login_warnings,
                 last_played,
                 (resume, warning),
                 friend_icons,
@@ -2685,6 +2709,7 @@ impl Switcher {
                 view.levels = levels;
                 view.ranks = ranks;
                 view.notes = notes;
+                view.login_warnings = login_warnings;
                 view.last_played = last_played;
                 view.launching = false;
                 let initial_shortcut = view.initial_shortcut.take();
@@ -2697,12 +2722,14 @@ impl Switcher {
                 match result {
                     Ok(message) => {
                         view.status = message.unwrap_or_else(|| {
-                            "Ready. Stay signed in must be checked when saving a Riot account."
-                                .into()
+                            "Tick Stay signed in when signing in to Riot Client.".into()
                         })
                     }
                     Err(error) => {
                         log::error!("ui.work.failed error={error}");
+                        if matches!(completed_operation, Some(Operation::Save { .. })) {
+                            view.input_error = Some(error.to_string());
+                        }
                         view.error = true;
                         view.status = error.to_string();
                     }
@@ -2893,13 +2920,18 @@ impl Switcher {
         if self.busy {
             return;
         }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         self.busy = true;
         self.error = false;
         self.input_error = None;
-        self.status = "Reading the signed-in Riot ID…".into();
-        let task = cx
-            .background_executor()
-            .spawn(async { riot::current_account_name() });
+        self.resolved_name = None;
+        self.status = "Checking the saved Riot login?".into();
+        let task = cx.background_executor().spawn(async move {
+            crate::profiles::require_saved_login(&store.active)?;
+            riot::current_account_name()
+        });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
             let _ = entity.update_in(cx, |view, window, cx| {
@@ -2915,9 +2947,10 @@ impl Switcher {
                         window.focus(&view.input.focus_handle(cx), cx);
                     }
                     Err(error) => {
-                        log::error!("account.riot_id.failed error={error}");
+                        log::error!("account.login_check.failed error={error}");
                         view.error = true;
-                        view.status = format!("Could not read the Riot ID: {error}");
+                        view.status = error.to_string();
+                        view.input_error = Some(error.to_string());
                     }
                 }
                 cx.notify();
@@ -3153,8 +3186,7 @@ impl Switcher {
                     .or_else(|| self.active_profile.clone())
                 else {
                     self.error = true;
-                    self.status =
-                        "Select a profile first; friends come from the active account.".into();
+                    self.status = "Select a profile to see its friends.".into();
                     cx.notify();
                     return;
                 };
@@ -3214,6 +3246,7 @@ impl Switcher {
                 }
             }
             UiAction::Prepare if self.add_step == AddAccountStep::Choose => {
+                self.input_error = None;
                 self.pending = Some((Operation::Prepare, "Close Riot processes and clear the active local login to sign into another account? Saved accounts stay intact. If you have not saved the current login yet, cancel and choose Save current login first.".into()));
                 window.focus(&self.dialog_cancel_focus, cx);
             }
@@ -3620,12 +3653,6 @@ impl Switcher {
     }
 
     fn titlebar(&self, window: &Window, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
-        let count = self.profiles.len();
-        let count_label = if count == 0 {
-            "NO ALTER EGOS".to_string()
-        } else {
-            format!("{count:02} ALTER EGOS")
-        };
         div()
             .id("titlebar")
             .role(gpui::Role::Toolbar)
@@ -3668,10 +3695,11 @@ impl Switcher {
                             .text_size(px(16.))
                             .child("qSwitch"),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).bg(t.line()))
-                    .child(hud_label("RIOT ACCOUNT PROFILES", t.muted()))
                     .child(div().flex_1())
-                    .child(hud_label(count_label, t.faint())),
+                    .child(hud_label(
+                        concat!("v", env!("CARGO_PKG_VERSION")),
+                        t.faint(),
+                    )),
             )
             .child(self.theme_button(t, cx))
             .child(self.window_button(WindowControl::Minimize, window, t, cx))
@@ -3718,10 +3746,15 @@ impl Switcher {
             None => placeholder(),
         };
         let level = self.levels.get(name).copied();
-        let accessible_label = match level {
+        let mut accessible_label = match level {
             Some(level) => format!("{name}. League level {level}"),
             None => name.to_owned(),
         };
+        let login_warning = self.login_warnings.get(name).copied();
+        if let Some(warning) = login_warning {
+            accessible_label.push_str(". ");
+            accessible_label.push_str(warning);
+        }
         let (game_name, tag) = riot_id_parts(name);
         let mut name_line = div()
             .w_full()
@@ -3775,7 +3808,18 @@ impl Switcher {
             .flex()
             .flex_col()
             .gap_1()
-            .child(name_line);
+            .child(name_line)
+            .when_some(login_warning, |column, warning| {
+                column.child(
+                    div()
+                        .font_family(font_body())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(rgb(t.danger))
+                        .child(warning),
+                )
+            });
         let name_column = match level {
             Some(level) => {
                 let meta = div()
@@ -3912,6 +3956,7 @@ impl Switcher {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .max_w_full()
                     .child(self.button(
                         ("note", index),
                         "",
@@ -3983,7 +4028,7 @@ impl Switcher {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        if self.profiles.is_empty() {
+        if self.profiles.is_empty() && !self.busy && self.store.is_some() {
             list = list.child(
                 div()
                     .h_full()
@@ -4003,7 +4048,6 @@ impl Switcher {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(hud_label("00 / ACCOUNTS", t.faint()))
                             .child(
                                 div()
                                     .font_family(font_display())
@@ -4019,7 +4063,7 @@ impl Switcher {
                                     .text_size(px(15.))
                                     .line_height(px(24.))
                                     .text_color(t.muted())
-                                    .child("Add your current Riot login, or sign into another account and save it here. Session files stay on this PC."),
+                                    .child("Save a Riot login to launch games with that account. Session files stay on this PC."),
                             )
                             .child(div().pt_2().child(self.button(
                                 "empty-add",
@@ -4060,7 +4104,7 @@ impl Switcher {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(t.muted())
-                    .child("No favourites yet. Add the friends you look for most."),
+                    .child("No favourites yet."),
             );
         }
         let mut favourites: Vec<_> = self
@@ -4226,23 +4270,10 @@ impl Switcher {
                     .h(px(32.))
                     .flex()
                     .items_center()
-                    .justify_between()
                     .px(px(20.))
                     .border_b_1()
                     .border_color(t.line())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(hud_label("02", t.faint()))
-                            .child(hud_label("/", t.faint()))
-                            .child(hud_label("FAVOURITES", t.muted())),
-                    )
-                    .child(hud_label(
-                        format!("{:02}", self.favourites.len()),
-                        t.faint(),
-                    )),
+                    .child(hud_label("FAVOURITES", t.muted())),
             )
             .child(div().flex_shrink_0().p(px(20.)).child(self.button(
                 "add-favourite",
@@ -4280,29 +4311,14 @@ impl Switcher {
             .border_b_1()
             .border_color(t.line())
             .bg(rgb(t.bg_sunken))
-            .child(div().size(px(8.)).flex_shrink_0().bg(rgb(t.accent_ink)))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(220.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(hud_label(
-                        format!("UPDATE AVAILABLE · {}", update.version),
-                        rgb(t.accent_ink),
-                    ))
-                    .child(
-                        div()
-                            .font_family(font_body())
-                            .text_size(px(14.))
-                            .line_height(px(20.))
-                            .text_color(t.muted())
-                            .child(format!(
-                                "A newer qSwitch release is available. You are running v{}.",
-                                env!("CARGO_PKG_VERSION")
-                            )),
-                    ),
+                    .font_family(font_body())
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(rgb(t.ink))
+                    .child(format!("qSwitch {} is available.", update.version)),
             )
             .child(
                 div()
@@ -4317,7 +4333,7 @@ impl Switcher {
                         } else {
                             "OPEN RELEASE"
                         },
-                        Some(Icon::ArrowRight),
+                        None,
                         ButtonKind::Primary,
                         UiAction::OpenUpdate,
                         enabled,
@@ -4411,12 +4427,12 @@ impl Switcher {
     }
 
     fn status_bar(&self, enabled: bool, t: Theme, cx: &Context<Self>) -> gpui::AnyElement {
-        let (label, color, message_color) = if self.error {
-            ("ERROR", rgb(t.danger), rgb(t.danger))
+        let (label, color) = if self.error {
+            (Some("Error"), rgb(t.danger))
         } else if self.busy {
-            ("BUSY", rgb(t.accent_ink), t.muted())
+            (Some("Busy"), rgb(t.accent_ink))
         } else {
-            ("READY", t.muted(), t.muted())
+            (None, t.muted())
         };
         div()
             .id("status-bar")
@@ -4439,16 +4455,7 @@ impl Switcher {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().size(px(8.)).flex_shrink_0().bg(color))
-                    .child(
-                        div()
-                            .font_family(font_mono())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_size(px(11.))
-                            .line_height(px(18.))
-                            .text_color(color)
-                            .child(label),
-                    )
+                    .when_some(label, |status, label| status.child(hud_label(label, color)))
                     .child(
                         div()
                             .flex_1()
@@ -4456,8 +4463,8 @@ impl Switcher {
                             .font_family(font_body())
                             .text_size(px(13.))
                             .line_height(px(18.))
-                            .text_color(message_color)
-                            .child(self.status.clone()),
+                            .text_color(if self.error { color } else { t.muted() })
+                            .child(login_reminder(self.status.clone(), t)),
                     ),
             )
             .child(self.appear_offline_toggle(enabled, t, cx))
@@ -4468,7 +4475,6 @@ impl Switcher {
     fn dialog_shell(
         &self,
         key: &'static str,
-        eyebrow: &'static str,
         title: &'static str,
         body: String,
         field: Option<gpui::AnyElement>,
@@ -4482,7 +4488,9 @@ impl Switcher {
             .id(key)
             .role(gpui::Role::AlertDialog)
             .aria_label(title)
-            .aria_description(body.clone())
+            .when(!body.is_empty(), |panel| {
+                panel.aria_description(body.clone())
+            })
             .w_full()
             .max_w(px(width))
             .border_1()
@@ -4490,33 +4498,29 @@ impl Switcher {
             .bg(rgb(t.bg_raised))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .h(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_6()
-                    .border_b_1()
-                    .border_color(t.line())
-                    .child(hud_label(eyebrow, t.muted()).flex_shrink_0().mr_3())
-                    .child(
-                        hud_label(
-                            if key == "dialog-favourites" {
+            .when(key == "dialog-favourites", |panel| {
+                panel.child(
+                    div()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .px_6()
+                        .border_b_1()
+                        .border_color(t.line())
+                        .child(
+                            hud_label(
                                 format!(
                                     "ACTIVE: {}",
                                     self.active_profile.as_deref().unwrap_or("None")
-                                )
-                            } else {
-                                "CHANGE PENDING".to_owned()
-                            },
-                            t.faint(),
-                        )
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap(),
-                    ),
-            )
+                                ),
+                                t.muted(),
+                            )
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap(),
+                        ),
+                )
+            })
             .child(
                 div()
                     .p_6()
@@ -4532,14 +4536,16 @@ impl Switcher {
                             .text_color(rgb(t.ink_strong))
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .font_family(font_body())
-                            .text_size(px(15.))
-                            .line_height(px(24.))
-                            .text_color(t.muted())
-                            .child(body),
-                    )
+                    .when(!body.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .font_family(font_body())
+                                .text_size(px(15.))
+                                .line_height(px(24.))
+                                .text_color(t.muted())
+                                .child(login_reminder(body, t)),
+                        )
+                    })
                     .when_some(field, |panel, field| panel.child(field)),
             )
             .child(
@@ -4816,7 +4822,6 @@ impl Switcher {
             ];
             return Some(self.dialog_shell(
                 "dialog-confirm",
-                "02 / CONFIRM",
                 title,
                 message.clone(),
                 None,
@@ -4830,12 +4835,12 @@ impl Switcher {
         if let Some(prompt) = &self.queue_prompt {
             let body = if prompt.change {
                 format!(
-                    "Close League and Riot Client and switch to {}? Choose Client only to open League without a lobby, or pick a queue. Start the queue also begins matchmaking; accept ready checks yourself.",
+                    "Close League and Riot Client and switch to {}? Client only opens League without a lobby. Turn on Start the queue to begin matchmaking. Accept ready checks in League.",
                     prompt.name
                 )
             } else {
                 format!(
-                    "Launch League as {}? Choose Client only to open League without a lobby, or pick a queue. Start the queue also begins matchmaking; accept ready checks yourself.",
+                    "Launch League as {}? Client only opens League without a lobby. Turn on Start the queue to begin matchmaking. Accept ready checks in League.",
                     prompt.name
                 )
             };
@@ -4888,7 +4893,6 @@ impl Switcher {
                 .into_any_element();
             return Some(self.dialog_shell(
                 "dialog-queue",
-                "02 / LEAGUE",
                 "League start options",
                 body,
                 None,
@@ -4930,7 +4934,8 @@ impl Switcher {
                 .overflow_y_scroll()
                 .border_1()
                 .border_color(t.line());
-            if online.is_empty() && offline.is_empty() {
+            let roster_ready = self.roster.status == Some(chat::Status::Ready);
+            if roster_ready && online.is_empty() && offline.is_empty() {
                 list = list.child(
                     div()
                         .p(px(16.))
@@ -4938,10 +4943,10 @@ impl Switcher {
                         .text_size(px(13.))
                         .line_height(px(20.))
                         .text_color(t.muted())
-                        .child(if self.roster.friends.is_empty() {
-                            self.friend_status()
+                        .child(if filter.is_empty() {
+                            "No friends left to add."
                         } else {
-                            "No friends left to add.".to_owned()
+                            "No friends match your search."
                         }),
                 );
             }
@@ -5008,13 +5013,18 @@ impl Switcher {
                 .gap_3()
                 .child(hud_label("SEARCH", t.faint()))
                 .child(self.friend_filter.clone())
-                .child(list)
+                .when(roster_ready || !self.roster.friends.is_empty(), |field| {
+                    field.child(list)
+                })
                 .into_any_element();
             return Some(self.dialog_shell(
                 "dialog-favourites",
-                "03 / FAVOURITES",
                 "Add to favourites",
-                self.friend_status(),
+                if roster_ready {
+                    String::new()
+                } else {
+                    self.friend_status()
+                },
                 Some(field),
                 None,
                 None,
@@ -5068,9 +5078,8 @@ impl Switcher {
             ];
             return Some(self.dialog_shell(
                 "dialog-note",
-                "02 / PROFILE NOTE",
                 "Edit note",
-                format!("Set an optional note for {name}. Leave it empty to remove the note."),
+                format!("Account: {name}. Leave the note blank to remove it."),
                 Some(field.into_any_element()),
                 None,
                 None,
@@ -5080,6 +5089,17 @@ impl Switcher {
             ));
         }
         let busy = self.busy;
+        let login_error = || {
+            self.input_error.as_ref().map(|message| {
+                div()
+                    .font_family(font_body())
+                    .text_size(px(15.))
+                    .line_height(px(24.))
+                    .text_color(rgb(t.danger))
+                    .child(login_reminder(message.clone(), t))
+                    .into_any_element()
+            })
+        };
         match self.add_step {
             AddAccountStep::Closed => None,
             AddAccountStep::Choose => {
@@ -5099,7 +5119,7 @@ impl Switcher {
                     self.button(
                         "another-account",
                         "LOG INTO ANOTHER ACCOUNT",
-                        Some(Icon::ArrowRight),
+                        None,
                         ButtonKind::DangerOutline,
                         UiAction::Prepare,
                         !busy,
@@ -5123,10 +5143,13 @@ impl Switcher {
                 ];
                 Some(self.dialog_shell(
                     "dialog-choose",
-                    "02 / ADD ACCOUNT",
                     "Add account",
-                    "Already signed into the account you want? Save the current login. Otherwise, sign into another account through Riot Client.".into(),
-                    None,
+                    if self.input_error.is_some() {
+                        String::new()
+                    } else {
+                        "Tick Stay signed in when signing in to Riot Client.".into()
+                    },
+                    login_error(),
                     None,
                     None,
                     buttons,
@@ -5163,10 +5186,9 @@ impl Switcher {
                 ];
                 Some(self.dialog_shell(
                     "dialog-signin",
-                    "02 / ADD ACCOUNT · SIGN IN",
                     "Sign into Riot Client",
-                    "In the Riot Client window, log into your next account with Stay signed in checked. Then return here. Your saved accounts stay intact; do not click Sign Out.".into(),
-                    None,
+                    if self.input_error.is_some() { String::new() } else { "Tick Stay signed in before you log in to Riot Client. Then return here. Do not click Sign Out.".into() },
+                    login_error(),
                     None,
                     None,
                     buttons,
@@ -5251,9 +5273,8 @@ impl Switcher {
                 ];
                 Some(self.dialog_shell(
                     "dialog-name",
-                    "02 / ADD ACCOUNT · NOTE",
                     "Save account",
-                    "The Riot ID is detected automatically. Add an optional note that appears next to it. Stay signed in must be checked; saving closes Riot Client and captures the current login.".into(),
+                    "Saving closes Riot Client and saves the current login.".into(),
                     Some(field),
                     None,
                     None,
@@ -5293,101 +5314,41 @@ impl Render for Switcher {
             .border_color(t.line())
             .child(corner_tick(true, t.line_strong()))
             .child(corner_tick(false, t.line_strong()))
-            .child(
-                div()
-                    .h(px(32.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(40.))
-                    .border_b_1()
-                    .border_color(t.line())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(hud_label("01", t.faint()))
-                            .child(hud_label("/", t.faint()))
-                            .child(hud_label("PROFILES", t.muted())),
-                    )
-                    .child(hud_label(
-                        format!(
-                            "SAME PLAYER · v{}",
-                            env!("CARGO_PKG_VERSION")
-                        ),
-                        t.faint(),
-                    )),
-            )
             .when_some(update_banner, |frame, banner| frame.child(banner))
             .child(
                 div()
                     .px(px(40.))
-                    .pt(px(32.))
-                    .pb(px(24.))
+                    .py_4()
                     .flex_shrink_0()
                     .flex()
-                    .flex_col()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(t.line())
                     .child(
                         div()
-                            .flex()
-                            .items_end()
+                            .font_family(font_display())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(30.))
+                            .line_height(px(36.))
                             .text_color(rgb(t.ink_strong))
-                            .child(
-                                div()
-                                    .font_family(font_display())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_size(px(38.))
-                                    .line_height(px(42.))
-                                    .child("Profiles. One "),
-                            )
-                            .child(
-                                div()
-                                    .font_family(font_editorial())
-                                    .italic()
-                                    .font_weight(gpui::FontWeight::NORMAL)
-                                    .text_size(px(46.))
-                                    .line_height(px(46.))
-                                    .child("switch"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(font_display())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_size(px(38.))
-                                    .line_height(px(42.))
-                                    .child("."),
-                            ),
+                            .child("Profiles"),
                     )
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .font_family(font_body())
-                            .text_size(px(16.))
-                            .line_height(px(25.))
-                            .text_color(t.muted())
-                            .child("Launch League, TFT, or Valorant under a saved Riot account. Sessions stay on this PC."),
-                    )
-                    .child(
-                        div()
-                            .mt(px(20.))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_3()
-                            .child(self.button(
-                                "add",
-                                "ADD ACCOUNT",
-                                Some(Icon::Plus),
-                                ButtonKind::Primary,
-                                UiAction::Add,
-                                available,
-                                None,
-                                t,
-                                cx,
-                            )),
-                    ),
+                    .when(!self.profiles.is_empty(), |header| {
+                        header.child(self.button(
+                            "add",
+                            "ADD ACCOUNT",
+                            Some(Icon::Plus),
+                            ButtonKind::Primary,
+                            UiAction::Add,
+                            available,
+                            None,
+                            t,
+                            cx,
+                        ))
+                    }),
             )
             .child(self.profile_list(available, t, cx));
 
